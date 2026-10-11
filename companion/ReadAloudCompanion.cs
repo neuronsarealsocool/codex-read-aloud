@@ -1,0 +1,335 @@
+// No network calls, screenshots, simulated input, or chat storage access.
+// Accessibility reads run only after the user launches the companion.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+
+namespace ReadAloudCompanion {
+    public class Snapshot {
+        public string Context = "", Key = "", Text = "", Status = "";
+        public bool Busy;
+    }
+
+    // Kept independent of UI Automation so startup, streaming and navigation
+    // behaviour can be tested without reading a live application's interface.
+    public class CompletionTracker {
+        class State {
+            public string Candidate = "", Delivered = "";
+            public DateTime Changed;
+            public bool Busy;
+            public int Generation;
+        }
+        readonly Dictionary<string, State> contexts = new Dictionary<string, State>();
+        public Snapshot Observe(Snapshot s, DateTime now) {
+            if (String.IsNullOrEmpty(s.Context)) return null;
+            State state;
+            string candidate = s.Key + "\n" + s.Text;
+            if (!contexts.TryGetValue(s.Context, out state)) {
+                if (contexts.Count >= 64) contexts.Clear();
+                state = new State { Candidate = candidate, Delivered = candidate, Changed = now, Busy = s.Busy };
+                contexts.Add(s.Context, state);
+                return null; // Never read the existing history when first opening a chat.
+            }
+            if (s.Busy) {
+                if (!state.Busy) { state.Generation++; state.Delivered = ""; }
+                state.Busy = true;
+                state.Candidate = candidate;
+                state.Changed = now;
+                return null;
+            }
+            if (state.Busy) { state.Busy = false; state.Delivered = ""; state.Changed = now; }
+            if (candidate != state.Candidate) { state.Candidate = candidate; state.Changed = now; }
+            if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < 5) return null;
+            return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
+        }
+        public void Acknowledge(Snapshot s) {
+            State state;
+            if (contexts.TryGetValue(s.Context, out state)) state.Delivered = state.Candidate;
+        }
+        public void SuppressPending() {
+            foreach (State state in contexts.Values) state.Delivered = state.Candidate;
+        }
+    }
+
+    public class AccessibleNode {
+        public string Name = "", Id = "", Kind = "", Key = "";
+        public List<AccessibleNode> Children = new List<AccessibleNode>();
+    }
+
+    public static class AnswerSelector {
+        static readonly Regex AssistantId = new Regex(@"(?:^|[-_])assistant(?:$|[-_])", RegexOptions.IgnoreCase);
+        public static bool IsAssistant(AccessibleNode n) {
+            return AssistantId.IsMatch(n.Id) || Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Assistant said|Assistant):?$", RegexOptions.IgnoreCase);
+        }
+        static bool IsUser(AccessibleNode n) {
+            return Regex.IsMatch(n.Name.Trim(), @"^(You said|User):?$", RegexOptions.IgnoreCase)
+                || Regex.IsMatch(n.Id, @"(?:^|[-_])user(?:$|[-_])", RegexOptions.IgnoreCase);
+        }
+        static IEnumerable<AccessibleNode> Flatten(AccessibleNode n) {
+            yield return n;
+            foreach (AccessibleNode child in n.Children) foreach (AccessibleNode item in Flatten(child)) yield return item;
+        }
+        static IEnumerable<string> Texts(AccessibleNode n) {
+            // Interactive controls and composer fields are never answer text.
+            if (n.Kind == "Button" || n.Kind == "Edit" || n.Kind == "MenuItem" || n.Kind == "ToolBar") yield break;
+            if (IsAssistant(n) || IsUser(n)) {
+                foreach (AccessibleNode c in n.Children) foreach (string t in Texts(c)) yield return t;
+                yield break;
+            }
+            if ((n.Kind == "Text" || n.Kind == "DocumentText") && !String.IsNullOrWhiteSpace(n.Name)) { yield return n.Name; yield break; }
+            foreach (AccessibleNode c in n.Children) foreach (string t in Texts(c)) yield return t;
+        }
+        public static Snapshot Select(AccessibleNode root, string window) {
+            List<AccessibleNode> nodes = Flatten(root).ToList();
+            bool busy = nodes.Any(n => n.Kind == "Button" && Regex.IsMatch(n.Name.Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase));
+            string key = "", text = "";
+            // Explicit assistant message containers are preferred over headings.
+            foreach (AccessibleNode n in nodes.Where(IsAssistant)) {
+                string body = String.Join("\n", Texts(n)).Trim();
+                if (body.Length > 0) { key = n.Key; text = body; }
+            }
+            // Some Chromium accessibility trees expose sibling role headings.
+            // Read only between the last assistant heading and the next role.
+            if (text.Length == 0) {
+                int start = nodes.FindLastIndex(IsAssistant);
+                if (start >= 0) {
+                    key = nodes[start].Key;
+                    var parts = new List<string>();
+                    for (int i = start + 1; i < nodes.Count; i++) {
+                        AccessibleNode n = nodes[i];
+                        if (IsUser(n) || IsAssistant(n)) break;
+                        if (n.Kind == "Text" && !String.IsNullOrWhiteSpace(n.Name)) parts.Add(n.Name);
+                    }
+                    text = String.Join("\n", parts).Trim();
+                }
+            }
+            // The window identifies the observation context. A new message key
+            // distinguishes replies; generation transitions cover repeated text.
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy,
+                Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
+        }
+    }
+
+    static class AccessibilityReader {
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        public static Snapshot ReadForeground() {
+            IntPtr hwnd = GetForegroundWindow();
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            string name;
+            try { name = Process.GetProcessById((int)pid).ProcessName; }
+            catch { return new Snapshot { Status = "Waiting for Codex or ChatGPT to be foreground." }; }
+            if (!name.Equals("Codex", StringComparison.OrdinalIgnoreCase) && !name.Equals("ChatGPT", StringComparison.OrdinalIgnoreCase))
+                return new Snapshot { Status = "Waiting for Codex or ChatGPT to be foreground." };
+            // No element clicks, focus changes, keyboard input, clipboard writes,
+            // or access to other apps. A bounded read of this window only.
+            var watch = Stopwatch.StartNew();
+            int count = 0;
+            AccessibleNode root = ReadNode(AutomationElement.FromHandle(hwnd), watch, ref count, 0);
+            if (count >= 2000 || watch.ElapsedMilliseconds > 1500)
+                return new Snapshot { Status = "Accessibility tree too large. Use Read clipboard." };
+            return AnswerSelector.Select(root, pid + ":" + hwnd + ":" + root.Name);
+        }
+        static AccessibleNode ReadNode(AutomationElement e, Stopwatch watch, ref int count, int depth) {
+            var n = new AccessibleNode();
+            if (count >= 2000 || depth >= 40 || watch.ElapsedMilliseconds > 1500) return n;
+            count++;
+            try {
+                n.Name = e.Current.Name ?? "";
+                n.Id = e.Current.AutomationId ?? "";
+                n.Kind = e.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+                n.Key = String.Join(".", e.GetRuntimeId().Select(v => v.ToString()));
+                if (n.Kind == "Button" || n.Kind == "Edit" || n.Kind == "MenuItem" || n.Kind == "ToolBar") return n;
+                TreeWalker walker = TreeWalker.ControlViewWalker;
+                AutomationElement child = walker.GetFirstChild(e);
+                while (child != null && count < 2000 && watch.ElapsedMilliseconds <= 1500) {
+                    n.Children.Add(ReadNode(child, watch, ref count, depth + 1));
+                    child = walker.GetNextSibling(child);
+                }
+            } catch (ElementNotAvailableException) { }
+            return n;
+        }
+    }
+
+    sealed class CompanionForm : Form {
+        readonly string reader;
+        readonly CompletionTracker tracker = new CompletionTracker();
+        readonly Label status = new Label();
+        readonly CheckBox automatic = new CheckBox();
+        readonly NotifyIcon tray = new NotifyIcon();
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        readonly SemaphoreSlim commands = new SemaphoreSlim(1, 1);
+        bool polling;
+        int epoch;
+        readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        public CompanionForm(string path, bool watch) {
+            reader = path;
+            Text = "Read Aloud Companion";
+            ClientSize = new Size(540, 240);
+            MinimumSize = new Size(500, 280);
+            Font = new Font("Segoe UI", 10);
+            var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), AutoScroll = true };
+            automatic.Text = "Watch completed answers in foreground Codex / ChatGPT";
+            automatic.AutoSize = true;
+            automatic.Checked = watch;
+            automatic.CheckedChanged += delegate { epoch++; tracker.SuppressPending(); };
+            layout.Controls.Add(automatic);
+            status.AutoSize = false; status.Size = new Size(490, 55); status.Text = watch ? "Open a chat, then request a new answer. Existing history is skipped." : "Watching paused. Click Auto on, switch to Chat or Work, then request a new answer.";
+            layout.Controls.Add(status);
+            AddButton(layout, "Read clipboard", async delegate {
+                if (!Clipboard.ContainsText()) { status.Text = "Clipboard has no text."; return; }
+                await Command("On", null, null);
+                await Command("Test", Clipboard.GetText(), null);
+            });
+            AddButton(layout, "Stop", async delegate { epoch++; tracker.SuppressPending(); await Command("Stop", null, null); });
+            AddButton(layout, "Auto on", async delegate { await Command("On", null, null); automatic.Checked = true; });
+            AddButton(layout, "Auto off", async delegate { automatic.Checked = false; await Command("Off", null, null); });
+            AddButton(layout, "Slower", async delegate { await Command("Slower", null, null); });
+            AddButton(layout, "Faster", async delegate { await Command("Faster", null, null); });
+            AddButton(layout, "Hazel", async delegate { await Command("Voice", null, "Microsoft Hazel Desktop"); });
+            AddButton(layout, "Kokoro Heart", async delegate { await Command("Voice", null, "af_heart"); });
+            AddButton(layout, "Kokoro Emma", async delegate { await Command("Voice", null, "bf_emma"); });
+            AddButton(layout, "George", async delegate { await Command("Voice", null, "Microsoft George"); });
+            AddButton(layout, "Susan", async delegate { await Command("Voice", null, "Microsoft Susan"); });
+            Controls.Add(layout);
+            tray.Icon = SystemIcons.Information; tray.Text = "Read Aloud Companion"; tray.Visible = true;
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Show controls", null, delegate { Show(); WindowState = FormWindowState.Normal; Activate(); });
+            menu.Items.Add("Stop speech", null, async delegate { epoch++; tracker.SuppressPending(); await Command("Stop", null, null); });
+            menu.Items.Add("Exit", null, delegate { Close(); });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += delegate { Show(); WindowState = FormWindowState.Normal; Activate(); };
+            Resize += delegate { if (WindowState == FormWindowState.Minimized) Hide(); };
+            FormClosed += delegate { timer.Stop(); tray.Dispose(); };
+            timer.Interval = 1200; timer.Tick += Poll; timer.Start();
+        }
+        void AddButton(FlowLayoutPanel panel, string text, Func<Task> handler) {
+            var button = new Button { Text = text, AutoSize = true, Padding = new Padding(3), Margin = new Padding(3) };
+            button.Click += async delegate { try { await handler(); } catch (Exception e) { status.Text = e.Message; } };
+            panel.Controls.Add(button);
+        }
+        async void Poll(object sender, EventArgs args) {
+            if (polling || !automatic.Checked) return;
+            polling = true;
+            int revision = epoch;
+            try {
+                Snapshot snapshot = await Task.Run(() => AccessibilityReader.ReadForeground());
+                if (revision != epoch || !automatic.Checked) return;
+                status.Text = snapshot.Status;
+                Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
+                if (ready == null) return;
+                string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
+                // A disabled engine is deliberate, so do not replay this answer
+                // later when the user turns automatic reading back on.
+                tracker.Acknowledge(ready);
+                status.Text = result;
+            } catch (Exception e) { status.Text = "Detection unavailable: " + e.Message + " Use Read clipboard."; }
+            finally { polling = false; }
+        }
+        async Task<string> Command(string mode, string text, string value) {
+            await commands.WaitAsync();
+            try {
+                string arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(reader) + " -Mode " + mode;
+                // Text is always JSON on stdin, never interpolated as shell code.
+                if (mode == "Test") {
+                    // Test mode has an argument interface; use encoded PowerShell
+                    // with a JSON literal decoded inside it, not answer source.
+                    string literal = Convert.ToBase64String(Encoding.UTF8.GetBytes(text ?? ""));
+                    string script = "& '" + reader.Replace("'", "''") + "' -Mode Test -Text ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + literal + "')))";
+                    arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                }
+                if (value != null) arguments += " -Value " + Quote(value);
+                string result = await Task.Run(() => {
+                    var info = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"), arguments) {
+                        UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
+                        RedirectStandardOutput = true, RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+                    };
+                    using (Process p = Process.Start(info)) {
+                        Task<string> output = p.StandardOutput.ReadToEndAsync();
+                        Task<string> error = p.StandardError.ReadToEndAsync();
+                        if (mode == "Companion") {
+                            byte[] bytes = Encoding.UTF8.GetBytes(text ?? "{}");
+                            p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                        }
+                        p.StandardInput.Close();
+                        if (!p.WaitForExit(30000)) { p.Kill(); throw new Exception("Reader command timed out."); }
+                        Task.WaitAll(output, error);
+                        if (p.ExitCode != 0) throw new Exception(error.Result.Trim());
+                        return output.Result.Trim();
+                    }
+                });
+                status.Text = result;
+                return result;
+            } finally { commands.Release(); }
+        }
+        static string Quote(string value) { return "\"" + value.Replace("\"", "") + "\""; }
+    }
+
+    static class Program {
+        [STAThread] static int Main(string[] args) {
+            if (args.Contains("--self-test")) return SelfTest();
+            string reader = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "scripts", "reader.ps1");
+            if (!File.Exists(reader)) reader = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "plugins", "read-aloud", "scripts", "reader.ps1"));
+            int index = Array.IndexOf(args, "--reader");
+            if (index >= 0 && index + 1 < args.Length) reader = Path.GetFullPath(args[index + 1]);
+            if (!File.Exists(reader)) { MessageBox.Show("Cannot find reader.ps1. Launch with --reader <path>.", "Read Aloud Companion"); return 1; }
+            bool created;
+            using (var mutex = new Mutex(true, "Local\\CodexReadAloudCompanion", out created)) {
+                if (!created) { MessageBox.Show("The companion is already running. Use its tray icon."); return 0; }
+                Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new CompanionForm(reader, !args.Contains("--paused")));
+            }
+            return 0;
+        }
+        static void Check(bool condition, string label) { if (!condition) throw new Exception(label); }
+        static int SelfTest() {
+            try {
+                DateTime t = DateTime.UtcNow;
+                var tracker = new CompletionTracker();
+                var s = new Snapshot { Context = "chat", Key = "1", Text = "Old answer" };
+                Check(tracker.Observe(s, t) == null, "startup must skip history");
+                Check(tracker.Observe(s, t.AddSeconds(10)) == null, "history stays silent");
+                s.Busy = true; tracker.Observe(s, t.AddSeconds(11));
+                s.Text = "Partial"; Check(tracker.Observe(s, t.AddSeconds(20)) == null, "never read during streaming");
+                s.Busy = false; s.Text = "Complete answer"; tracker.Observe(s, t.AddSeconds(21));
+                Check(tracker.Observe(s, t.AddSeconds(24)) == null, "wait for settling");
+                Snapshot done = tracker.Observe(s, t.AddSeconds(27)); Check(done != null, "read settled answer");
+                tracker.Acknowledge(done); Check(tracker.Observe(s, t.AddSeconds(40)) == null, "deduplicate polling");
+                s.Busy = true; tracker.Observe(s, t.AddSeconds(41)); s.Busy = false; tracker.Observe(s, t.AddSeconds(42));
+                Check(tracker.Observe(s, t.AddSeconds(48)) != null, "repeated identical answer after generation");
+                tracker.SuppressPending(); Check(tracker.Observe(s, t.AddSeconds(60)) == null, "stop suppresses pending answer");
+                s.Context = "other chat"; Check(tracker.Observe(s, t.AddSeconds(70)) == null, "new chat skips old history");
+                var tree = new AccessibleNode { Children = new List<AccessibleNode> {
+                    new AccessibleNode { Kind = "Text", Name = "Sidebar secret" },
+                    new AccessibleNode { Id = "message-assistant-1", Key = "a", Children = new List<AccessibleNode> {
+                        new AccessibleNode { Kind = "Text", Name = "2." },
+                        new AccessibleNode { Kind = "Button", Name = "Copy" },
+                        new AccessibleNode { Kind = "Edit", Name = "Private draft" } } } } };
+                Check(AnswerSelector.Select(tree, "window").Text == "2.", "only assistant text, no controls/draft/sidebar");
+                tree.Children.Clear(); tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "You said:" });
+                tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Question" });
+                tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "ChatGPT said:", Key = "b" });
+                tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Newest reply" });
+                tree.Children.Add(new AccessibleNode { Kind = "Button", Name = "Stop generating" });
+                Snapshot selected = AnswerSelector.Select(tree, "window");
+                Check(selected.Text == "Newest reply" && selected.Busy, "heading selector and generation control");
+                tree.Children.Clear(); tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Unlabelled text" });
+                Check(AnswerSelector.Select(tree, "window").Text == "", "fail closed without assistant marker");
+                Console.WriteLine("Companion fixture tests passed."); return 0;
+            } catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
+        }
+    }
+}

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Hook','Worker','On','Off','Stop','Status','Voices','Voice','Engine','Rate','Faster','Slower','Normal','ProgressOn','ProgressOff','Narrate','Controls','Preview','Test')]
+    [ValidateSet('Hook','Companion','Worker','On','Off','Stop','Status','Voices','Voice','Engine','Rate','Faster','Slower','Normal','ProgressOn','ProgressOff','Narrate','Controls','Preview','Test')]
     [string]$Mode = 'Status',
     [string]$Text = '',
     [string]$Value = '',
@@ -74,6 +74,33 @@ function Queue-Speech([string]$SpeechText, $Settings, [string]$Id) {
     catch { Remove-Item -LiteralPath $requestPath -ErrorAction SilentlyContinue; throw }
 }
 
+# Serialize final-answer requests from the hook and desktop companion. A receipt
+# contains only a digest; commentary and manual playback do not affect it.
+function Queue-FinalSpeech([string]$SpeechText, $Settings, [string]$Id, [string]$Source) {
+    $gate = New-Object System.Threading.Mutex($false, ('Local\CodexReadAloudFinal_' + $suffix))
+    $locked = $false
+    try {
+        try { $locked = $gate.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+        if (-not $locked) { throw 'Timed out waiting to queue an answer.' }
+        $receiptPath = Join-Path $DataDir 'final-receipt.json'
+        $digestInput = [regex]::Replace($SpeechText.ToLowerInvariant(), '[^\p{L}\p{N}]', '')
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [BitConverter]::ToString($hasher.ComputeHash($utf8.GetBytes($digestInput))).Replace('-','') }
+        finally { $hasher.Dispose() }
+        if (Test-Path -LiteralPath $receiptPath) {
+            $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $age = ([DateTime]::UtcNow - [DateTime]::Parse($receipt.updated).ToUniversalTime()).TotalSeconds
+            if ($receipt.digest -eq $digest -and $receipt.source -ne $Source -and $age -ge 0 -and $age -lt 30) { return $false }
+        }
+        Queue-Speech $SpeechText $Settings $Id
+        Write-JsonFile $receiptPath @{digest=$digest; source=$Source; updated=[DateTime]::UtcNow.ToString('o')}
+        return $true
+    } finally {
+        if ($locked) { $gate.ReleaseMutex() }
+        $gate.Dispose()
+    }
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($DataDir)
     $settings = Get-Settings
@@ -94,7 +121,16 @@ try {
                 if ($latest.turn -eq $turnKey) { break }
             }
             $speechText = Get-SpokenText $inputObject.last_assistant_message $settings
-            if ($speechText) { Queue-Speech $speechText $settings $turnKey }
+            if ($speechText) { [void](Queue-FinalSpeech $speechText $settings $turnKey 'hook') }
+        }
+        'Companion' {
+            [Console]::InputEncoding = $utf8
+            $inputObject = [Console]::In.ReadToEnd() | ConvertFrom-Json
+            if (-not $settings.enabled) { '{"queued":false,"reason":"disabled"}'; break }
+            $speechText = Get-SpokenText ([string]$inputObject.text) $settings
+            if (-not $speechText) { '{"queued":false,"reason":"empty"}'; break }
+            $queued = Queue-FinalSpeech $speechText $settings ('companion:' + [string]$inputObject.id) 'companion'
+            @{queued=$queued; reason=$(if ($queued) {'queued'} else {'already read by hook'})} | ConvertTo-Json -Compress
         }
         'Worker' {
             $mutex = New-Object System.Threading.Mutex($false, $mutexName)
