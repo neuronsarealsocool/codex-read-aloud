@@ -4,7 +4,7 @@ A separate Windows tray application for Chat, Work and Codex surfaces. It sends 
 
 ## Run
 
-Download `codex-read-aloud-1.6.0.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.0), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
+Download `codex-read-aloud-1.6.1.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.1), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
 
 From a repository clone:
 

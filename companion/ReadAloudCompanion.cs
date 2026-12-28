@@ -70,7 +70,7 @@ namespace ReadAloudCompanion {
     public static class AnswerSelector {
         static readonly Regex AssistantId = new Regex(@"(?:^|[-_])assistant(?:$|[-_])", RegexOptions.IgnoreCase);
         public static bool IsAssistant(AccessibleNode n) {
-            return AssistantId.IsMatch(n.Id) || Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Assistant said|Assistant):?$", RegexOptions.IgnoreCase);
+            return AssistantId.IsMatch(n.Id) || Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Dot said|Dot|Assistant said|Assistant):?$", RegexOptions.IgnoreCase);
         }
         static bool IsUser(AccessibleNode n) {
             return Regex.IsMatch(n.Name.Trim(), @"^(You said|User):?$", RegexOptions.IgnoreCase)
@@ -326,6 +326,11 @@ namespace ReadAloudCompanion {
                 tree.Children.Add(new AccessibleNode { Kind = "Button", Name = "Stop generating" });
                 Snapshot selected = AnswerSelector.Select(tree, "window");
                 Check(selected.Text == "Newest reply" && selected.Busy, "heading selector and generation control");
+                foreach (string heading in new[] { "Dot said:", "Dot:", "Dot" }) {
+                    tree.Children[2].Name = heading;
+                    selected = AnswerSelector.Select(tree, "window");
+                    Check(selected.Text == "Newest reply" && selected.Busy, "Dot heading: " + heading);
+                }
                 tree.Children.Clear(); tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Unlabelled text" });
                 Check(AnswerSelector.Select(tree, "window").Text == "", "fail closed without assistant marker");
                 Console.WriteLine("Companion fixture tests passed."); return 0;
