@@ -20,6 +20,7 @@ namespace ReadAloudCompanion {
         public string Context = "", Key = "", Text = "", Status = "";
         public bool Busy;
         public bool IsDot;
+        public bool Targeted;
         public bool FastStart;
     }
 
@@ -65,12 +66,17 @@ namespace ReadAloudCompanion {
             State state;
             if (contexts.TryGetValue(s.Context, out state)) state.Delivered = state.Candidate;
         }
+        public bool Pending(Snapshot s) {
+            State state;
+            return !s.Busy && s.Text.Length > 0 && contexts.TryGetValue(s.Context, out state) && state.Candidate != state.Delivered;
+        }
         public void SuppressPending() {
             foreach (State state in contexts.Values) state.Delivered = state.Candidate;
         }
     }
 
     public class AccessibleNode {
+        public AutomationElement Element;
         public string Name = "", Id = "", Kind = "", Key = "";
         public List<AccessibleNode> Children = new List<AccessibleNode>();
     }
@@ -132,6 +138,37 @@ namespace ReadAloudCompanion {
     }
 
     static class AccessibilityReader {
+        static AutomationElement target;
+        internal static void ForgetAnswer() { target = null; }
+        static string context;
+        static DateTime expires;
+        static CacheRequest Request(TreeScope scope) {
+            var request = new CacheRequest { TreeScope = scope, TreeFilter = Automation.ControlViewCondition };
+            request.Add(AutomationElement.NameProperty);
+            request.Add(AutomationElement.AutomationIdProperty);
+            request.Add(AutomationElement.ControlTypeProperty);
+            request.Add(AutomationElement.RuntimeIdProperty);
+            return request;
+        }
+        static AccessibleNode Cached(AutomationElement e, ref int budget, int depth) {
+            if (--budget < 0 || depth > 40) throw new InvalidOperationException("Oversized answer tree");
+            var n = new AccessibleNode { Element = e, Name = e.Cached.Name ?? "", Id = e.Cached.AutomationId ?? "",
+                Kind = e.Cached.ControlType.ProgrammaticName.Replace("ControlType.", ""),
+                Key = String.Join(".", ((int[])e.GetCachedPropertyValue(AutomationElement.RuntimeIdProperty)).Select(v => v.ToString())) };
+            if (n.Kind != "Button" && n.Kind != "Edit" && n.Kind != "MenuItem" && n.Kind != "ToolBar" && e.CachedChildren != null)
+                foreach (AutomationElement child in e.CachedChildren) n.Children.Add(Cached(child, ref budget, depth + 1));
+            return n;
+        }
+        internal static AccessibleNode FindAnswerGroup(AccessibleNode n, string key) {
+            if (String.IsNullOrEmpty(key)) return null;
+            foreach (var child in n.Children) {
+                if (child.Key == key && AnswerSelector.IsAssistant(child))
+                    return child.Children.Count == 0 ? n : child;
+                var match = FindAnswerGroup(child, key);
+                if (match != null) return match;
+            }
+            return null;
+        }
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         public static Snapshot ReadForeground() {
@@ -147,7 +184,41 @@ namespace ReadAloudCompanion {
             // or access to other apps. A bounded read of this window only.
             var watch = Stopwatch.StartNew();
             int count = 0;
-            AccessibleNode root = ReadNode(AutomationElement.FromHandle(hwnd), watch, ref count, 0);
+            var window = AutomationElement.FromHandle(hwnd);
+            string current = pid + ":" + hwnd + ":" + window.Current.Name;
+            try {
+                int budget = 2000;
+                if (target != null && current == context && DateTime.UtcNow < expires) {
+                    var group = Cached(target.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
+                    var answer = AnswerSelector.Select(group, current);
+                    if (answer.Text.Length > 0 && answer.IsDot && GetForegroundWindow() == hwnd) {
+                        // The generation button can live outside the answer group.
+                        using (Request(TreeScope.Element).Activate()) {
+                            var buttons = window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                            foreach (AutomationElement button in buttons)
+                                if (Regex.IsMatch((button.Cached.Name ?? "").Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase)) answer.Busy = true;
+                        }
+                        answer.Targeted = true;
+                        if (answer.Busy) target = null;
+                        return GetForegroundWindow() == hwnd ? answer : new Snapshot();
+                    }
+                }
+                target = null;
+                budget = 2000;
+                var tree = Cached(window.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
+                var result = AnswerSelector.Select(tree, current);
+                if (result.IsDot && !result.Busy && result.Text.Length > 0) {
+                    var group = FindAnswerGroup(tree, result.Key);
+                    if (group != null && group != tree && AnswerSelector.Select(group, current).Text == result.Text) {
+                        target = group.Element;
+                        context = current;
+                        expires = DateTime.UtcNow.AddMilliseconds(1450);
+                    }
+                }
+                if (result.Text.Length > 0 || result.Busy) return GetForegroundWindow() == hwnd ? result : new Snapshot();
+            } catch (Exception) { target = null; } // Older providers may lack cache support.
+            watch.Restart();
+            AccessibleNode root = ReadNode(window, watch, ref count, 0);
             if (count >= 2000 || watch.ElapsedMilliseconds > 1500)
                 return new Snapshot { Status = "Accessibility tree too large. Use Read clipboard." };
             return AnswerSelector.Select(root, pid + ":" + hwnd + ":" + root.Name);
@@ -246,7 +317,8 @@ namespace ReadAloudCompanion {
                 snapshot.FastStart = fastStart.Checked;
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
-                LogTiming(new { stage = "detection", milliseconds = detectionMs, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
+                if (ready != null || !tracker.Pending(snapshot)) AccessibilityReader.ForgetAnswer();
+                LogTiming(new { stage = "detection", milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
                 var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
@@ -349,8 +421,12 @@ namespace ReadAloudCompanion {
                 tracker.Observe(s, t.AddSeconds(80));
                 s.Key = "Dot reply"; s.Text = "New Dot answer";
                 tracker.Observe(s, t.AddSeconds(81));
+                Check(tracker.Pending(s), "cache while settling");
                 Check(tracker.Observe(s, t.AddSeconds(82)) == null, "Dot still briefly settles");
-                Check(tracker.Observe(s, t.AddSeconds(82.5)) != null, "Dot fallback completes at 1.5 seconds");
+                var settled = tracker.Observe(s, t.AddSeconds(82.5));
+                Check(settled != null, "Dot fallback completes at 1.5 seconds");
+                tracker.Acknowledge(settled);
+                Check(!tracker.Pending(s), "discard cached answer after delivery");
                 s.Busy = true;
                 Check(tracker.Observe(s, t.AddSeconds(90)) == null, "Dot never reads while generation is detected");
                 s.Context = "Generic assistant ID"; s.Busy = false; s.IsDot = false; s.FastStart = true;
@@ -379,6 +455,9 @@ namespace ReadAloudCompanion {
                     tree.Children[2].Name = heading;
                     selected = AnswerSelector.Select(tree, "window");
                     Check(selected.Text == "Newest reply" && selected.Busy && selected.IsDot, "Dot heading: " + heading);
+                    var outer = new AccessibleNode { Children = new List<AccessibleNode> { tree } };
+                    Check(AccessibilityReader.FindAnswerGroup(outer, selected.Key) == tree, "locate Dot siblings");
+                    Check(AccessibilityReader.FindAnswerGroup(outer, "stale") == null, "missing answer requires rescan");
                 }
                 tree.Children.Clear(); tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Unlabelled text" });
                 Check(AnswerSelector.Select(tree, "window").Text == "", "fail closed without assistant marker");
