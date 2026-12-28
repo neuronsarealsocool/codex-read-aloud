@@ -4,7 +4,7 @@ A separate Windows tray application for Chat, Work and Codex surfaces. It sends 
 
 ## Run
 
-Download `codex-read-aloud-1.6.3.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.3), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
+Download `codex-read-aloud-1.6.4.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.4), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
 
 From a repository clone:
 
@@ -36,3 +36,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File plugins/read-aloud/scrip
 ```
 
 Fixture tests cover startup/history suppression, generation settling, repeated identical replies, Stop suppression, assistant container/heading selection and refusal to read unlabelled window text. Bridge tests use isolated muted Windows settings, check duplicate suppression in both directions, JSON/Unicode input and automatic-off behaviour. They do not inspect a live app.
+
+### Fast start (1.6.4)
+The Fast start checkbox is enabled on launch and uses a one-second fallback regardless of assistant heading. Uncheck it for the conservative fallback described above. Recognised active generation still blocks playback. Without a recognised generation control, pauses longer than one second can trigger speech before completion. Timing-only diagnostics (no answer text, titles or message identifiers) are capped at roughly 64 KB in LocalAppData/CodexReadAloud/companion-timing.jsonl; reader_dispatch measures queue submission, not audible sound onset.
+

@@ -20,6 +20,7 @@ namespace ReadAloudCompanion {
         public string Context = "", Key = "", Text = "", Status = "";
         public bool Busy;
         public bool IsDot;
+        public bool FastStart;
     }
 
     // Kept independent of UI Automation so startup, streaming and navigation
@@ -56,7 +57,7 @@ namespace ReadAloudCompanion {
                 if (state.Candidate == state.Delivered) state.ConfirmedEnd = false;
                 state.Candidate = candidate; state.Changed = now;
             }
-            double settleSeconds = state.ConfirmedEnd ? 0.75 : s.IsDot ? 1.5 : 5;
+            double settleSeconds = state.ConfirmedEnd ? 0.75 : s.FastStart ? 1 : s.IsDot ? 1.5 : 5;
             if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < settleSeconds) return null;
             return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
         }
@@ -177,6 +178,7 @@ namespace ReadAloudCompanion {
         readonly CompletionTracker tracker = new CompletionTracker();
         readonly Label status = new Label();
         readonly CheckBox automatic = new CheckBox();
+        readonly CheckBox fastStart = new CheckBox();
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly SemaphoreSlim commands = new SemaphoreSlim(1, 1);
@@ -195,6 +197,9 @@ namespace ReadAloudCompanion {
             automatic.Checked = watch;
             automatic.CheckedChanged += delegate { epoch++; tracker.SuppressPending(); };
             layout.Controls.Add(automatic);
+            fastStart.Text = "Fast start (1 second pause; may read unfinished answers)";
+            fastStart.AutoSize = true; fastStart.Checked = true;
+            layout.Controls.Add(fastStart);
             status.AutoSize = false; status.Size = new Size(490, 55); status.Text = watch ? "Open a chat, then request a new answer. Existing history is skipped." : "Watching paused. Click Auto on, switch to Chat or Work, then request a new answer.";
             layout.Controls.Add(status);
             AddButton(layout, "Read clipboard", async delegate {
@@ -234,18 +239,33 @@ namespace ReadAloudCompanion {
             polling = true;
             int revision = epoch;
             try {
+                var detectionWatch = Stopwatch.StartNew();
                 Snapshot snapshot = await Task.Run(() => AccessibilityReader.ReadForeground());
+                long detectionMs = detectionWatch.ElapsedMilliseconds;
                 if (revision != epoch || !automatic.Checked) return;
+                snapshot.FastStart = fastStart.Checked;
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
+                LogTiming(new { stage = "detection", milliseconds = detectionMs, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
+                var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
+                LogTiming(new { stage = "reader_dispatch", milliseconds = dispatchWatch.ElapsedMilliseconds });
                 // A disabled engine is deliberate, so do not replay this answer
                 // later when the user turns automatic reading back on.
                 tracker.Acknowledge(ready);
                 status.Text = result;
             } catch (Exception e) { status.Text = "Detection unavailable: " + e.Message + " Use Read clipboard."; }
             finally { polling = false; }
+        }
+        void LogTiming(object details) {
+            try {
+                string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexReadAloud");
+                Directory.CreateDirectory(directory);
+                string path = Path.Combine(directory, "companion-timing.jsonl");
+                if (File.Exists(path) && new FileInfo(path).Length > 65536) File.WriteAllText(path, "");
+                File.AppendAllText(path, json.Serialize(new { utc = DateTime.UtcNow.ToString("o"), timing = details }) + Environment.NewLine, new UTF8Encoding(false));
+            } catch { /* Diagnostics must not interrupt playback. No answer text is logged. */ }
         }
         async Task<string> Command(string mode, string text, string value) {
             await commands.WaitAsync();
@@ -333,6 +353,14 @@ namespace ReadAloudCompanion {
                 Check(tracker.Observe(s, t.AddSeconds(82.5)) != null, "Dot fallback completes at 1.5 seconds");
                 s.Busy = true;
                 Check(tracker.Observe(s, t.AddSeconds(90)) == null, "Dot never reads while generation is detected");
+                s.Context = "Generic assistant ID"; s.Busy = false; s.IsDot = false; s.FastStart = true;
+                tracker.Observe(s, t.AddSeconds(100));
+                s.Text = "Answer without a Dot label";
+                tracker.Observe(s, t.AddSeconds(101));
+                Check(tracker.Observe(s, t.AddSeconds(101.5)) == null, "fast mode still settles briefly");
+                Check(tracker.Observe(s, t.AddSeconds(102)) != null, "fast mode does not depend on Dot heading");
+                s.Busy = true;
+                Check(tracker.Observe(s, t.AddSeconds(110)) == null, "fast mode still suppresses active generation");
                 var tree = new AccessibleNode { Children = new List<AccessibleNode> {
                     new AccessibleNode { Kind = "Text", Name = "Sidebar secret" },
                     new AccessibleNode { Id = "message-assistant-1", Key = "a", Children = new List<AccessibleNode> {
