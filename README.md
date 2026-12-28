@@ -25,7 +25,7 @@ If `codex` is not found, install or expose the Codex CLI on PATH first. Plugin s
 
 The local completion hook does not cover ordinary Chat or cloud-orchestrated Work. The separate Windows [desktop companion](companion/README.md) provides tray controls, a manual Read clipboard fallback and accessibility-based detection for the foreground Codex/ChatGPT app. It reuses the existing offline voices and prevents duplicate speech when the local completion hook also handles an answer. The initial user reports successful playback; detection remains experimental because app layouts and accessibility labels vary.
 
-Download and extract [the 1.6.1 release ZIP](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.1), then double-click **Install-Companion.cmd**. No Codex plugin installation is needed for the companion's manual or accessibility modes. The installer copies its dependencies locally, creates a desktop shortcut and launches the controls. Keep the chat app in the foreground and request a new answer. Kokoro remains optional and needs its one-time setup; Windows voices work immediately when installed.
+Download and extract [the 1.6.2 release ZIP](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.2), then double-click **Install-Companion.cmd**. No Codex plugin installation is needed for the companion's manual or accessibility modes. The installer copies its dependencies locally, creates a desktop shortcut and launches the controls. Keep the chat app in the foreground and request a new answer. Kokoro remains optional and needs its one-time setup; Windows voices work immediately when installed.
 
 ### Additional Windows voices (1.4)
 
@@ -129,4 +129,4 @@ After Kokoro setup, run its installed venv Python with `plugins/read-aloud/scrip
 
 After GPU setup, add `--require-cuda` to that test command to verify both synthesis and playback actually retain CUDA rather than silently using CPU fallback.
 
-Current version: **1.6.1**. Licensed under MIT; see [LICENSE](LICENSE).
+Current version: **1.6.2**. Licensed under MIT; see [LICENSE](LICENSE).

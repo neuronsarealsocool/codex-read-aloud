@@ -28,6 +28,7 @@ namespace ReadAloudCompanion {
             public string Candidate = "", Delivered = "";
             public DateTime Changed;
             public bool Busy;
+            public bool ConfirmedEnd;
             public int Generation;
         }
         readonly Dictionary<string, State> contexts = new Dictionary<string, State>();
@@ -42,15 +43,20 @@ namespace ReadAloudCompanion {
                 return null; // Never read the existing history when first opening a chat.
             }
             if (s.Busy) {
+                state.ConfirmedEnd = false;
                 if (!state.Busy) { state.Generation++; state.Delivered = ""; }
                 state.Busy = true;
                 state.Candidate = candidate;
                 state.Changed = now;
                 return null;
             }
-            if (state.Busy) { state.Busy = false; state.Delivered = ""; state.Changed = now; }
-            if (candidate != state.Candidate) { state.Candidate = candidate; state.Changed = now; }
-            if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < 5) return null;
+            if (state.Busy) { state.Busy = false; state.ConfirmedEnd = true; state.Delivered = ""; state.Changed = now; }
+            if (candidate != state.Candidate) {
+                if (state.Candidate == state.Delivered) state.ConfirmedEnd = false;
+                state.Candidate = candidate; state.Changed = now;
+            }
+            double settleSeconds = state.ConfirmedEnd ? 0.75 : 5;
+            if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < settleSeconds) return null;
             return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
         }
         public void Acknowledge(Snapshot s) {
@@ -213,7 +219,7 @@ namespace ReadAloudCompanion {
             tray.DoubleClick += delegate { Show(); WindowState = FormWindowState.Normal; Activate(); };
             Resize += delegate { if (WindowState == FormWindowState.Minimized) Hide(); };
             FormClosed += delegate { timer.Stop(); tray.Dispose(); };
-            timer.Interval = 1200; timer.Tick += Poll; timer.Start();
+            timer.Interval = 500; timer.Tick += Poll; timer.Start();
         }
         void AddButton(FlowLayoutPanel panel, string text, Func<Task> handler) {
             var button = new Button { Text = text, AutoSize = true, Padding = new Padding(3), Margin = new Padding(3) };
@@ -305,13 +311,17 @@ namespace ReadAloudCompanion {
                 s.Busy = true; tracker.Observe(s, t.AddSeconds(11));
                 s.Text = "Partial"; Check(tracker.Observe(s, t.AddSeconds(20)) == null, "never read during streaming");
                 s.Busy = false; s.Text = "Complete answer"; tracker.Observe(s, t.AddSeconds(21));
-                Check(tracker.Observe(s, t.AddSeconds(24)) == null, "wait for settling");
-                Snapshot done = tracker.Observe(s, t.AddSeconds(27)); Check(done != null, "read settled answer");
+                Check(tracker.Observe(s, t.AddSeconds(21.5)) == null, "brief settling after observed generation end");
+                Snapshot done = tracker.Observe(s, t.AddSeconds(22)); Check(done != null, "read within one second of observed end");
                 tracker.Acknowledge(done); Check(tracker.Observe(s, t.AddSeconds(40)) == null, "deduplicate polling");
                 s.Busy = true; tracker.Observe(s, t.AddSeconds(41)); s.Busy = false; tracker.Observe(s, t.AddSeconds(42));
                 Check(tracker.Observe(s, t.AddSeconds(48)) != null, "repeated identical answer after generation");
                 tracker.SuppressPending(); Check(tracker.Observe(s, t.AddSeconds(60)) == null, "stop suppresses pending answer");
                 s.Context = "other chat"; Check(tracker.Observe(s, t.AddSeconds(70)) == null, "new chat skips old history");
+                s.Key = "new answer"; s.Text = "No generation signal";
+                tracker.Observe(s, t.AddSeconds(71));
+                Check(tracker.Observe(s, t.AddSeconds(72)) == null, "retain conservative fallback without generation signal");
+                Check(tracker.Observe(s, t.AddSeconds(76)) != null, "fallback settles after five seconds");
                 var tree = new AccessibleNode { Children = new List<AccessibleNode> {
                     new AccessibleNode { Kind = "Text", Name = "Sidebar secret" },
                     new AccessibleNode { Id = "message-assistant-1", Key = "a", Children = new List<AccessibleNode> {

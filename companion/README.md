@@ -4,7 +4,7 @@ A separate Windows tray application for Chat, Work and Codex surfaces. It sends 
 
 ## Run
 
-Download `codex-read-aloud-1.6.1.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.1), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
+Download `codex-read-aloud-1.6.2.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.2), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
 
 From a repository clone:
 
@@ -17,7 +17,7 @@ Requires Windows with .NET Framework 4.5 or later (normally included in Windows 
 
 For a local installation and desktop shortcut from source, run `companion/install.ps1`. `-ReaderPath <path>` can select scripts from an installed plugin; the helper copies the dependencies into the companion's directory. `-Paused` creates a shortcut with watching initially disabled. This helper does not add anything to Windows startup.
 
-Keep Codex or ChatGPT in the foreground and request a new answer. Detection uses Windows accessibility metadata, recognises explicit assistant message IDs or English role headings, waits for a Stop-generating control to disappear, then waits five seconds for text to settle. The first observation in each recognised window/title context is a baseline and does not speak old history. Unrecognised layouts produce a visible status and stay silent.
+Keep Codex or ChatGPT in the foreground and request a new answer. Detection uses Windows accessibility metadata, recognises explicit assistant message IDs or English role headings, waits for a Stop-generating control to disappear, then waits 0.75 seconds for text to settle (five seconds when no generation-end signal was observed). The first observation in each recognised window/title context is a baseline and does not speak old history. Unrecognised layouts produce a visible status and stay silent.
 
 **The initial user reports that companion playback works.** This is still an experimental feature: individual Chat / Work / Codex layouts have not all been independently verified. Accessible labels differ by app release and language. Missing accessibility roles, virtualised history, changing chat titles or a missed generation indicator can prevent detection or lead to premature playback after a long streaming pause. It does not monitor browser tabs or background/minimised chats.
 
