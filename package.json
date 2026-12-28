@@ -1,6 +1,6 @@
 {
   "name": "codex-read-aloud-tests",
-  "version": "1.6.2",
+  "version": "1.6.3",
   "private": true,
   "scripts": {
     "test": "node plugins/read-aloud/scripts/test-controls.cjs",

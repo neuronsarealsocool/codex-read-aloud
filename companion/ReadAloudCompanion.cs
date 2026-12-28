@@ -19,6 +19,7 @@ namespace ReadAloudCompanion {
     public class Snapshot {
         public string Context = "", Key = "", Text = "", Status = "";
         public bool Busy;
+        public bool IsDot;
     }
 
     // Kept independent of UI Automation so startup, streaming and navigation
@@ -55,7 +56,7 @@ namespace ReadAloudCompanion {
                 if (state.Candidate == state.Delivered) state.ConfirmedEnd = false;
                 state.Candidate = candidate; state.Changed = now;
             }
-            double settleSeconds = state.ConfirmedEnd ? 0.75 : 5;
+            double settleSeconds = state.ConfirmedEnd ? 0.75 : s.IsDot ? 1.5 : 5;
             if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < settleSeconds) return null;
             return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
         }
@@ -98,6 +99,8 @@ namespace ReadAloudCompanion {
         }
         public static Snapshot Select(AccessibleNode root, string window) {
             List<AccessibleNode> nodes = Flatten(root).ToList();
+            AccessibleNode lastHeading = nodes.LastOrDefault(n => Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Dot said|Dot|Assistant said|Assistant):?$", RegexOptions.IgnoreCase));
+            bool isDot = lastHeading != null && Regex.IsMatch(lastHeading.Name.Trim(), @"^Dot(?: said)?:?$", RegexOptions.IgnoreCase);
             bool busy = nodes.Any(n => n.Kind == "Button" && Regex.IsMatch(n.Name.Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase));
             string key = "", text = "";
             // Explicit assistant message containers are preferred over headings.
@@ -122,7 +125,7 @@ namespace ReadAloudCompanion {
             }
             // The window identifies the observation context. A new message key
             // distinguishes replies; generation transitions cover repeated text.
-            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy,
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot,
                 Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
         }
     }
@@ -322,6 +325,14 @@ namespace ReadAloudCompanion {
                 tracker.Observe(s, t.AddSeconds(71));
                 Check(tracker.Observe(s, t.AddSeconds(72)) == null, "retain conservative fallback without generation signal");
                 Check(tracker.Observe(s, t.AddSeconds(76)) != null, "fallback settles after five seconds");
+                s.Context = "Dot chat"; s.IsDot = true;
+                tracker.Observe(s, t.AddSeconds(80));
+                s.Key = "Dot reply"; s.Text = "New Dot answer";
+                tracker.Observe(s, t.AddSeconds(81));
+                Check(tracker.Observe(s, t.AddSeconds(82)) == null, "Dot still briefly settles");
+                Check(tracker.Observe(s, t.AddSeconds(82.5)) != null, "Dot fallback completes at 1.5 seconds");
+                s.Busy = true;
+                Check(tracker.Observe(s, t.AddSeconds(90)) == null, "Dot never reads while generation is detected");
                 var tree = new AccessibleNode { Children = new List<AccessibleNode> {
                     new AccessibleNode { Kind = "Text", Name = "Sidebar secret" },
                     new AccessibleNode { Id = "message-assistant-1", Key = "a", Children = new List<AccessibleNode> {
@@ -339,7 +350,7 @@ namespace ReadAloudCompanion {
                 foreach (string heading in new[] { "Dot said:", "Dot:", "Dot" }) {
                     tree.Children[2].Name = heading;
                     selected = AnswerSelector.Select(tree, "window");
-                    Check(selected.Text == "Newest reply" && selected.Busy, "Dot heading: " + heading);
+                    Check(selected.Text == "Newest reply" && selected.Busy && selected.IsDot, "Dot heading: " + heading);
                 }
                 tree.Children.Clear(); tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Unlabelled text" });
                 Check(AnswerSelector.Select(tree, "window").Text == "", "fail closed without assistant marker");
