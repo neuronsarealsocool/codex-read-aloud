@@ -20,6 +20,7 @@ namespace ReadAloudCompanion {
         public string Context = "", Key = "", Text = "", Status = "";
         public bool Busy;
         public bool IsDot;
+        public bool Recovered, PlainStopOnly;
         public bool Targeted;
         public bool FastStart;
     }
@@ -27,6 +28,31 @@ namespace ReadAloudCompanion {
     // Kept independent of UI Automation so startup, streaming and navigation
     // behaviour can be tested without reading a live application's interface.
     public class CompletionTracker {
+        string dotWindow, dotKey, dotText;
+        DateTime dotUntil;
+        void FollowDot(Snapshot s, DateTime now) {
+            if (dotWindow != s.Context || now >= dotUntil) dotText = null;
+            if (String.IsNullOrWhiteSpace(s.Text)) return;
+            string text = Regex.Replace(s.Text, @"\s+", " ").Trim();
+            if (s.IsDot) {
+                dotWindow = s.Context;
+                dotKey = s.Key;
+                dotText = text;
+                dotUntil = now.AddSeconds(12);
+                return;
+            }
+            // Full-window scans may return a replacement accessibility element.
+            // Require continuous matching text, never length alone.
+            if (dotText == null || dotText.Length < 12 || !text.StartsWith(dotText, StringComparison.Ordinal)) {
+                dotText = null;
+                return;
+            }
+            if (text.Length > dotText.Length) dotUntil = now.AddSeconds(12);
+            dotText = text;
+            s.IsDot = s.Recovered = true;
+            s.Key = dotKey;
+            if (s.PlainStopOnly) s.Busy = false;
+        }
         class State {
             public string Candidate = "", Delivered = "";
             public DateTime Changed;
@@ -36,6 +62,7 @@ namespace ReadAloudCompanion {
         }
         readonly Dictionary<string, State> contexts = new Dictionary<string, State>();
         public Snapshot Observe(Snapshot s, DateTime now) {
+            FollowDot(s, now);
             if (String.IsNullOrEmpty(s.Context)) return null;
             State state;
             string candidate = s.Key + "\n" + s.Text;
@@ -71,6 +98,7 @@ namespace ReadAloudCompanion {
             return !s.Busy && s.Text.Length > 0 && contexts.TryGetValue(s.Context, out state) && state.Candidate != state.Delivered;
         }
         public void SuppressPending() {
+            dotText = null;
             foreach (State state in contexts.Values) state.Delivered = state.Candidate;
         }
     }
@@ -108,7 +136,8 @@ namespace ReadAloudCompanion {
             List<AccessibleNode> nodes = Flatten(root).ToList();
             AccessibleNode lastHeading = nodes.LastOrDefault(n => Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Dot said|Dot|Assistant said|Assistant):?$", RegexOptions.IgnoreCase));
             bool isDot = lastHeading != null && Regex.IsMatch(lastHeading.Name.Trim(), @"^Dot(?: said)?:?$", RegexOptions.IgnoreCase);
-            bool busy = nodes.Any(n => n.Kind == "Button" && Regex.IsMatch(n.Name.Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase));
+            bool explicitStop = nodes.Any(n => n.Kind == "Button" && Regex.IsMatch(n.Name.Trim(), @"^Stop (generating|response|streaming)$", RegexOptions.IgnoreCase));
+            bool busy = explicitStop || nodes.Any(n => n.Kind == "Button" && n.Name.Trim().Equals("Stop", StringComparison.OrdinalIgnoreCase));
             string key = "", text = "";
             // Explicit assistant message containers are preferred over headings.
             foreach (AccessibleNode n in nodes.Where(IsAssistant)) {
@@ -132,7 +161,7 @@ namespace ReadAloudCompanion {
             }
             // The window identifies the observation context. A new message key
             // distinguishes replies; generation transitions cover repeated text.
-            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot,
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, PlainStopOnly = busy && !explicitStop,
                 Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
         }
     }
@@ -353,7 +382,7 @@ namespace ReadAloudCompanion {
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
                 if (ready != null || (!tracker.Pending(snapshot) && !(snapshot.Busy && snapshot.IsDot))) AccessibilityReader.ForgetAnswer();
-                LogTiming(new { stage = "detection", milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
+                LogTiming(new { stage = "detection", recovered = snapshot.Recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
                 var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
@@ -447,6 +476,27 @@ namespace ReadAloudCompanion {
                     Check(form.IsDisposed, "explicit exit");
                 }
                 DateTime t = DateTime.UtcNow;
+                var follow = new CompletionTracker();
+                string body = new string('a', 84) + new string('b', 18) + " finished";
+                Func<int, Snapshot> sample = length => new Snapshot { Context="same", Key="node"+length,
+                    IsDot=length==84, Text=body.Substring(0,length), Busy=true, PlainStopOnly=true, FastStart=true };
+                follow.Observe(sample(84), t);
+                var next = sample(102);
+                Check(follow.Observe(next,t.AddMilliseconds(505)) == null && next.Recovered, "recover replaced node");
+                Check(follow.Observe(sample(111),t.AddMilliseconds(1502)) == null, "settle new text");
+                var spoken = follow.Observe(sample(111),t.AddSeconds(3));
+                Check(spoken != null && spoken.Text == body, "read final live reply");
+                follow.Acknowledge(spoken);
+                Check(follow.Observe(sample(111),t.AddSeconds(4)) == null, "no duplicate");
+                var guarded = sample(111); guarded.PlainStopOnly=false;
+                Check(follow.Observe(guarded,t.AddSeconds(5)) == null && guarded.Busy, "explicit generation blocks");
+                var other = sample(111); other.Context="different";
+                follow.Observe(other,t.AddSeconds(6));
+                Check(!other.Recovered, "no cross-context continuation");
+                follow.Observe(sample(84),t.AddSeconds(7));
+                var unrelated = sample(102); unrelated.Text=new string('z',102);
+                follow.Observe(unrelated,t.AddSeconds(8));
+                Check(!unrelated.Recovered, "reject unrelated text of expected length");
                 var saved = new Snapshot { Context="chat", Key="dot", IsDot=true, Text=new string('a',87) };
                 var groupTest = new AccessibleNode { Kind="Text", Name=saved.Text + new string('b',22) };
                 var refreshed = AccessibilityReader.RefreshGroup(groupTest,"chat",saved);
