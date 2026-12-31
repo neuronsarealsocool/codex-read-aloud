@@ -21,6 +21,7 @@ namespace ReadAloudCompanion {
         public bool Busy;
         public bool IsDot;
         public bool Recovered, PlainStopOnly;
+        public bool AnswerActions;
         public bool Targeted;
         public bool FastStart;
     }
@@ -35,7 +36,6 @@ namespace ReadAloudCompanion {
             if (String.IsNullOrWhiteSpace(s.Text)) return;
             string text = Regex.Replace(s.Text, @"\s+", " ").Trim();
             if (s.IsDot) {
-                if (s.Recovered && s.PlainStopOnly) s.Busy = false;
                 dotWindow = s.Context;
                 dotKey = s.Key;
                 dotText = text;
@@ -52,7 +52,6 @@ namespace ReadAloudCompanion {
             dotText = text;
             s.IsDot = s.Recovered = true;
             s.Key = dotKey;
-            if (s.PlainStopOnly) s.Busy = false;
         }
         class State {
             public string Candidate = "", Delivered = "";
@@ -65,6 +64,9 @@ namespace ReadAloudCompanion {
         public Snapshot Observe(Snapshot s, DateTime now) {
             FollowDot(s, now);
             if (String.IsNullOrEmpty(s.Context)) return null;
+            // A bare Stop can belong to a different task or the audio controls.
+            // Only explicit generation signals veto a confirmed answer footer.
+            if (s.PlainStopOnly && (s.IsDot || s.AnswerActions)) s.Busy = false;
             State state;
             string candidate = s.Key + "\n" + s.Text;
             if (!contexts.TryGetValue(s.Context, out state)) {
@@ -86,7 +88,9 @@ namespace ReadAloudCompanion {
                 if (state.Candidate == state.Delivered) state.ConfirmedEnd = false;
                 state.Candidate = candidate; state.Changed = now;
             }
-            double settleSeconds = state.ConfirmedEnd ? 0.75 : s.FastStart ? 1 : s.IsDot ? 1.5 : 5;
+            double settleSeconds = s.AnswerActions ? 0.4 :
+                s.PlainStopOnly && s.IsDot ? (s.FastStart ? 1 : 3) :
+                state.ConfirmedEnd ? 0.75 : s.FastStart ? 1 : s.IsDot ? 1.5 : 5;
             if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < settleSeconds) return null;
             return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
         }
@@ -154,9 +158,17 @@ namespace ReadAloudCompanion {
                     }
                 }
             }
+            bool actions = false;
+            if (role != null && text.Length > 0) {
+                // Never count previous turns' actions or a code block's Copy button.
+                var tail = nodes.Skip(nodes.IndexOf(role) + 1).TakeWhile(n => n.Kind != "Edit").ToList();
+                int end = tail.FindLastIndex(n => n.Kind == "Text" || n.Kind == "DocumentText");
+                actions = end >= 0 && tail.Skip(end + 1).Any(n => n.Kind == "Button" &&
+                    Regex.IsMatch(n.Name.Trim(), @"^(Copy (response|answer|message)|Good response|Bad response|Regenerate response|Read aloud)$", RegexOptions.IgnoreCase));
+            }
             // The window identifies the observation context. A new message key
             // distinguishes replies; generation transitions cover repeated text.
-            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, PlainStopOnly = busy && !explicitStop,
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, PlainStopOnly = busy && !explicitStop, AnswerActions = actions,
                 Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
         }
     }
@@ -245,12 +257,21 @@ namespace ReadAloudCompanion {
                         // The generation button can live outside the answer group.
                         using (Request(TreeScope.Element).Activate()) {
                             var buttons = window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-                            foreach (AutomationElement button in buttons)
-                                if (Regex.IsMatch((button.Cached.Name ?? "").Trim(), answer.Recovered ? @"^Stop (generating|response|streaming)$" : @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase)) { answer.Busy = true; answer.PlainStopOnly = false; }
+                            foreach (AutomationElement button in buttons) {
+                                string label = (button.Cached.Name ?? "").Trim();
+                                if (Regex.IsMatch(label, @"^Stop (generating|response|streaming)$", RegexOptions.IgnoreCase)) {
+                                    answer.Busy = true; answer.PlainStopOnly = false; break;
+                                }
+                                if (!answer.Busy && label.Equals("Stop", StringComparison.OrdinalIgnoreCase))
+                                    answer.Busy = answer.PlainStopOnly = true;
+                            }
                         }
                         answer.Targeted = true;
-                        previous = answer;
-                        return GetForegroundWindow() == hwnd ? answer : new Snapshot();
+                        // Refresh the whole turn if the cached subtree omits its footer.
+                        if (answer.Recovered || answer.AnswerActions || !answer.PlainStopOnly) {
+                            previous = answer;
+                            return GetForegroundWindow() == hwnd ? answer : new Snapshot();
+                        }
                     }
                 }
                 target = null;
@@ -397,7 +418,7 @@ namespace ReadAloudCompanion {
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
                 if (ready != null || (!tracker.Pending(snapshot) && !(snapshot.Busy && snapshot.IsDot))) AccessibilityReader.ForgetAnswer();
-                LogTiming(new { stage = "detection", recovered = snapshot.Recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
+                LogTiming(new { stage = "detection", actions = snapshot.AnswerActions, plainStop = snapshot.PlainStopOnly, recovered = snapshot.Recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
                 var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
@@ -414,7 +435,10 @@ namespace ReadAloudCompanion {
                 string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexReadAloud");
                 Directory.CreateDirectory(directory);
                 string path = Path.Combine(directory, "companion-timing.jsonl");
-                if (File.Exists(path) && new FileInfo(path).Length > 65536) File.WriteAllText(path, "");
+                if (File.Exists(path) && new FileInfo(path).Length > 1048576) {
+                    File.Copy(path, path + ".previous", true);
+                    File.WriteAllText(path, "");
+                }
                 File.AppendAllText(path, json.Serialize(new { utc = DateTime.UtcNow.ToString("o"), timing = details }) + Environment.NewLine, new UTF8Encoding(false));
             } catch { /* Diagnostics must not interrupt playback. No answer text is logged. */ }
         }
@@ -506,6 +530,30 @@ namespace ReadAloudCompanion {
                 mixed.Children.Add(new AccessibleNode { Kind="Text", Name="You said:" });
                 Check(AnswerSelector.Select(mixed,"mixed").Text=="","no stale assistant reply after user turn");
                 DateTime t = DateTime.UtcNow;
+                var footerTracker = new CompletionTracker();
+                var stopButton = new AccessibleNode { Kind="Button", Name="Stop" };
+                var actionsTree = new AccessibleNode { Children=new List<AccessibleNode> {
+                    new AccessibleNode { Kind="Button", Name="Copy response" }, dotRole, replyNode, stopButton } };
+                var baseline = AnswerSelector.Select(actionsTree,"footer");
+                Check(!baseline.AnswerActions, "ignore older action row");
+                footerTracker.Observe(baseline,t);
+                replyNode.Name = "New reply";
+                footerTracker.Observe(AnswerSelector.Select(actionsTree,"footer"),t.AddSeconds(1));
+                actionsTree.Children.Add(new AccessibleNode { Kind="Button", Name="Copy code" });
+                Check(!AnswerSelector.Select(actionsTree,"footer").AnswerActions, "ignore code actions");
+                actionsTree.Children.Add(new AccessibleNode { Kind="Button", Name="Good response" });
+                dotRole.Name = "Assistant";
+                var labelled = AnswerSelector.Select(actionsTree,"footer");
+                Check(labelled.AnswerActions && footerTracker.Observe(labelled,t.AddSeconds(1.5)) != null, "footer beats unrelated Stop without Dot heading");
+                stopButton.Name = "Stop generating";
+                Check(footerTracker.Observe(AnswerSelector.Select(actionsTree,"footer"),t.AddSeconds(3)) == null, "explicit generation beats footer");
+                stopButton.Name = "Stop";
+                dotRole.Name = "Dot said:";
+                actionsTree.Children.RemoveAt(actionsTree.Children.Count-1);
+                replyNode.Name = "New reply still growing";
+                footerTracker.Observe(AnswerSelector.Select(actionsTree,"footer"),t.AddSeconds(4));
+                var stable = AnswerSelector.Select(actionsTree,"footer");
+                Check(footerTracker.Observe(stable,t.AddSeconds(5)) == null && footerTracker.Observe(stable,t.AddSeconds(7)) != null, "plain Stop cannot block stable Dot forever");
                 var follow = new CompletionTracker();
                 string body = new string('a', 84) + new string('b', 18) + " finished";
                 Func<int, Snapshot> sample = length => new Snapshot { Context="same", Key="node"+length,
