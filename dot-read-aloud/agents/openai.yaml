@@ -1,0 +1,4 @@
+interface:
+  display_name: "Dot Read Aloud"
+  short_description: "Speak completed main Dot replies on this PC"
+  default_prompt: "Use $dot-read-aloud for my finished main Dot reply."

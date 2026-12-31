@@ -19,13 +19,19 @@ Try asking: **“Use Read Aloud to test speech, then show the reading controls.�
 
 If `codex` is not found, install or expose the Codex CLI on PATH first. Plugin support and hook review UI vary with client version. See [official plugin packaging documentation](https://developers.openai.com/plugins/build/plugins).
 
+## Direct Dot Playback Skill (optional)
+
+Extract the release ZIP. Install the Windows companion with Install-Companion.cmd if you do not already have its reader. With Python 3 installed, copy the entire dot-read-aloud folder to %USERPROFILE%\.codex\skills\dot-read-aloud. The helper uses the local plugin reader when available, then the installed companion reader. The companion window need not be running.
+
+In your main Dot conversation, ask “Use the dot-read-aloud skill for each completed reply on this PC.” The skill hands the finished answer to the local reader and returns without waiting for audio. It respects Auto off. Dot needs local execution and skill access. Invocation is best effort and can miss replies. To stop, ask Dot to stop using the skill.
+
 ## Features
 
 ### Desktop companion (1.6, experimental)
 
 The local completion hook does not cover ordinary Chat or cloud-orchestrated Work. The separate Windows [desktop companion](companion/README.md) provides tray controls, a manual Read clipboard fallback and accessibility-based detection for the foreground Codex/ChatGPT app. It reuses the existing offline voices and prevents duplicate speech when the local completion hook also handles an answer. The initial user reports successful playback; detection remains experimental because app layouts and accessibility labels vary.
 
-Download and extract [the 1.6.14 release ZIP](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.14), then double-click **Install-Companion.cmd**. No Codex plugin installation is needed for the companion's manual or accessibility modes. The installer copies its dependencies locally, creates a desktop shortcut and launches the controls. Keep the chat app in the foreground and request a new answer. Kokoro remains optional and needs its one-time setup; Windows voices work immediately when installed.
+Download and extract [the 1.7.0 release ZIP](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.7.0), then double-click **Install-Companion.cmd**. No Codex plugin installation is needed for the companion's manual or accessibility modes. The installer copies its dependencies locally, creates a desktop shortcut and launches the controls. Keep the chat app in the foreground and request a new answer. Kokoro remains optional and needs its one-time setup; Windows voices work immediately when installed.
 
 ### Additional Windows voices (1.4)
 
@@ -129,4 +135,4 @@ After Kokoro setup, run its installed venv Python with `plugins/read-aloud/scrip
 
 After GPU setup, add `--require-cuda` to that test command to verify both synthesis and playback actually retain CUDA rather than silently using CPU fallback.
 
-Current version: **1.6.14**. Licensed under MIT; see [LICENSE](LICENSE).
+Current version: **1.7.0**. Licensed under MIT; see [LICENSE](LICENSE).
