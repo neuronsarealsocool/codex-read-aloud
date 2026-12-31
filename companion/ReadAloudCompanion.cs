@@ -81,7 +81,7 @@ namespace ReadAloudCompanion {
                 if (state.Candidate == state.Delivered) state.ConfirmedEnd = false;
                 state.Candidate = candidate; state.Changed = now;
             }
-            double settleSeconds = state.ConfirmedEnd ? 0.75 : s.FastStart ? 1 : s.IsDot ? 1.5 : 5;
+            double settleSeconds = s.FastStart && s.IsDot ? 0.30 : state.ConfirmedEnd ? 0.75 : s.FastStart ? 1 : s.IsDot ? 1.5 : 5;
             if (String.IsNullOrWhiteSpace(s.Text) || candidate == state.Delivered || (now - state.Changed).TotalSeconds < settleSeconds) return null;
             return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
         }
@@ -318,7 +318,7 @@ namespace ReadAloudCompanion {
             automatic.Checked = watch;
             automatic.CheckedChanged += delegate { epoch++; tracker.SuppressPending(); };
             layout.Controls.Add(automatic);
-            fastStart.Text = "Fast start (1 second pause; may read unfinished answers)";
+            fastStart.Text = "Fast start (Dot 0.3 s, others 1 s; may read early)";
             fastStart.AutoSize = true; fastStart.Checked = true;
             layout.Controls.Add(fastStart);
             status.AutoSize = false; status.Size = new Size(490, 55); status.Text = watch ? "Open a chat, then request a new answer. Existing history is skipped." : "Watching paused. Click Auto on, switch to Chat or Work, then request a new answer.";
@@ -374,6 +374,7 @@ namespace ReadAloudCompanion {
                 snapshot.FastStart = fastStart.Checked;
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
+                timer.Interval = snapshot.IsDot && snapshot.FastStart && ready == null && tracker.Pending(snapshot) ? 110 : 500;
                 if (ready != null || (!(snapshot.IsDot && snapshot.Busy) && !tracker.Pending(snapshot))) AccessibilityReader.ForgetAnswer();
                 LogTiming(new { stage = "detection", recovered = recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, genericStop = snapshot.GenericStop, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
@@ -469,6 +470,18 @@ namespace ReadAloudCompanion {
                     Check(form.IsDisposed, "explicit exit");
                 }
                 DateTime t = DateTime.UtcNow;
+                var brief = new CompletionTracker();
+                var flash = new Snapshot { Context="brief", Key="old", IsDot=true, FastStart=true, Text="Previous" };
+                brief.Observe(flash,t);
+                flash.Key="new"; flash.Text=new string('x',30);
+                brief.Observe(flash,t.AddSeconds(1));
+                Check(brief.Observe(flash,t.AddMilliseconds(1220)) == null, "avoid premature Dot submission");
+                var quick = brief.Observe(flash,t.AddMilliseconds(1330));
+                Check(quick != null, "stable Dot reply queued before 511 ms label loss");
+                brief.Acknowledge(quick);
+                Check(brief.Observe(flash,t.AddMilliseconds(1440)) == null, "single fast submission");
+                flash.Text="Still writing"; flash.Busy=true;
+                Check(brief.Observe(flash,t.AddMilliseconds(1511)) == null, "busy Dot stays silent");
                 var gap = new CompletionTracker();
                 var partial = new Snapshot { Context="dot", Key="msg", Text="Opening", IsDot=true, Busy=true };
                 gap.Recover(partial,t);
