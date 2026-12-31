@@ -62,11 +62,21 @@ function Signal-Stop {
 function Write-State([string]$State, [string]$Id = '') {
     Write-JsonFile (Join-Path $DataDir 'playback.json') @{state=$State; request=$Id; updated=[DateTime]::UtcNow.ToString('o')}
 }
+function Write-ReaderTiming([string]$Stage,[string]$Id) {
+    try {
+        $path = Join-Path $DataDir 'reader-timing.jsonl'
+        if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -gt 65536) { [IO.File]::WriteAllText($path,'',$utf8) }
+        $source = if ($Mode -eq 'Hook' -and $Id -like 'Dot:*') {'dot-hook'} else {$Mode}
+        $line = @{utc=[datetime]::UtcNow.ToString('o');source=$source;stage=$Stage} | ConvertTo-Json -Compress
+        [IO.File]::AppendAllText($path,$line+[Environment]::NewLine,$utf8)
+    } catch {}
+}
 function Queue-Speech([string]$SpeechText, $Settings, [string]$Id) {
     $requestId = [guid]::NewGuid().ToString('N')
     $requestPath = Join-Path $DataDir ($requestId + '.json')
     Write-JsonFile $requestPath @{id=$requestId; text=$SpeechText; voice=$Settings.voice; rate=$Settings.rate; volume=$Settings.volume; engine=$Settings.engine; kokoroVoice=$Settings.kokoroVoice; windowsVoiceKind=$Settings.windowsVoiceKind}
     Write-JsonFile $latestPath @{id=$requestId; turn=$Id}
+    Write-ReaderTiming 'queued' $Id
     Signal-Stop
     $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Mode Worker -Request "' + $requestPath + '" -DataDir "' + $DataDir + '"'
@@ -90,7 +100,10 @@ function Queue-FinalSpeech([string]$SpeechText, $Settings, [string]$Id, [string]
         if (Test-Path -LiteralPath $receiptPath) {
             $receipt = Get-Content -LiteralPath $receiptPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $age = ([DateTime]::UtcNow - [DateTime]::Parse($receipt.updated).ToUniversalTime()).TotalSeconds
-            if ($receipt.digest -eq $digest -and $receipt.source -ne $Source -and $age -ge 0 -and $age -lt 30) { return $false }
+            if ($receipt.digest -eq $digest -and $receipt.source -ne $Source -and $age -ge 0 -and $age -lt 30) {
+                Write-ReaderTiming 'duplicate' $Id
+                return $false
+            }
         }
         Queue-Speech $SpeechText $Settings $Id
         Write-JsonFile $receiptPath @{digest=$digest; source=$Source; updated=[DateTime]::UtcNow.ToString('o')}

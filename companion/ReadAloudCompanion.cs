@@ -35,6 +35,7 @@ namespace ReadAloudCompanion {
             if (String.IsNullOrWhiteSpace(s.Text)) return;
             string text = Regex.Replace(s.Text, @"\s+", " ").Trim();
             if (s.IsDot) {
+                if (s.Recovered && s.PlainStopOnly) s.Busy = false;
                 dotWindow = s.Context;
                 dotKey = s.Key;
                 dotText = text;
@@ -134,29 +135,23 @@ namespace ReadAloudCompanion {
         }
         public static Snapshot Select(AccessibleNode root, string window) {
             List<AccessibleNode> nodes = Flatten(root).ToList();
-            AccessibleNode lastHeading = nodes.LastOrDefault(n => Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Dot said|Dot|Assistant said|Assistant):?$", RegexOptions.IgnoreCase));
-            bool isDot = lastHeading != null && Regex.IsMatch(lastHeading.Name.Trim(), @"^Dot(?: said)?:?$", RegexOptions.IgnoreCase);
             bool explicitStop = nodes.Any(n => n.Kind == "Button" && Regex.IsMatch(n.Name.Trim(), @"^Stop (generating|response|streaming)$", RegexOptions.IgnoreCase));
             bool busy = explicitStop || nodes.Any(n => n.Kind == "Button" && n.Name.Trim().Equals("Stop", StringComparison.OrdinalIgnoreCase));
+            // Resolve the role and body from a single turn, including mixed layouts.
+            var role = nodes.LastOrDefault(n => n.Kind != "Button" && n.Kind != "Edit" && (IsUser(n) || IsAssistant(n)));
+            bool isDot = role != null && Regex.IsMatch(role.Name.Trim(), @"^Dot(?: said)?:?$", RegexOptions.IgnoreCase);
             string key = "", text = "";
-            // Explicit assistant message containers are preferred over headings.
-            foreach (AccessibleNode n in nodes.Where(IsAssistant)) {
-                string body = String.Join("\n", Texts(n)).Trim();
-                if (body.Length > 0) { key = n.Key; text = body; }
-            }
-            // Some Chromium accessibility trees expose sibling role headings.
-            // Read only between the last assistant heading and the next role.
-            if (text.Length == 0) {
-                int start = nodes.FindLastIndex(IsAssistant);
-                if (start >= 0) {
-                    key = nodes[start].Key;
-                    var parts = new List<string>();
-                    for (int i = start + 1; i < nodes.Count; i++) {
-                        AccessibleNode n = nodes[i];
-                        if (IsUser(n) || IsAssistant(n)) break;
-                        if (n.Kind == "Text" && !String.IsNullOrWhiteSpace(n.Name)) parts.Add(n.Name);
+            if (role != null && IsAssistant(role)) {
+                key = role.Key;
+                text = String.Join("\n", Texts(role)).Trim();
+                if (text.Length == 0) {
+                    var parent = nodes.FirstOrDefault(n => n.Children.Contains(role));
+                    if (parent != null) {
+                        var siblings = parent.Children.SkipWhile(n => n != role).Skip(1)
+                            .TakeWhile(n => n.Kind != "Edit" && n.Kind != "ToolBar" && n.Kind != "Button"
+                                && !Flatten(n).Any(m => IsAssistant(m) || IsUser(m)));
+                        text = String.Join("\n", siblings.SelectMany(Texts)).Trim();
                     }
-                    text = String.Join("\n", parts).Trim();
                 }
             }
             // The window identifies the observation context. A new message key
@@ -177,13 +172,19 @@ namespace ReadAloudCompanion {
             // Only recover from the same live message group. Never play the
             // saved fragment by itself, or concatenate unrelated sibling text.
             if (prior.Text.Length < 12 || live.IsDot) return null;
-            var parts = AnswerSelector.Texts(group).Take(2).ToArray();
+            var parts = AnswerSelector.Texts(group).ToArray();
             string fresh = live.Text;
-            if (fresh.Length == 0 && parts.Length == 1) fresh = parts[0].Trim();
+            if (!fresh.StartsWith(prior.Text, StringComparison.Ordinal)) {
+                // A stale earlier message may be the only labelled item left.
+                // Match a unique live text node within this cached group only.
+                var matches = parts.Where(p => p.Trim().StartsWith(prior.Text, StringComparison.Ordinal)).Take(2).ToArray();
+                if (matches.Length != 1) return null;
+                fresh = matches[0].Trim();
+            }
             if (!fresh.StartsWith(prior.Text, StringComparison.Ordinal)) return null;
             live.Text = fresh;
             live.Key = prior.Key;
-            live.IsDot = true;
+            live.IsDot = live.Recovered = true;
             return live;
         }
         static string context;
@@ -235,14 +236,17 @@ namespace ReadAloudCompanion {
             try {
                 int budget = 2000;
                 if (target != null && current == context && DateTime.UtcNow < expires) {
-                    var group = Cached(target.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
-                    var answer = RefreshGroup(group, current, previous);
+                    Snapshot answer = null;
+                    try {
+                        var group = Cached(target.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
+                        answer = RefreshGroup(group, current, previous);
+                    } catch (ElementNotAvailableException) { /* Reacquire through the full cached tree below. */ }
                     if (answer != null && GetForegroundWindow() == hwnd) {
                         // The generation button can live outside the answer group.
                         using (Request(TreeScope.Element).Activate()) {
                             var buttons = window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
                             foreach (AutomationElement button in buttons)
-                                if (Regex.IsMatch((button.Cached.Name ?? "").Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase)) answer.Busy = true;
+                                if (Regex.IsMatch((button.Cached.Name ?? "").Trim(), answer.Recovered ? @"^Stop (generating|response|streaming)$" : @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase)) { answer.Busy = true; answer.PlainStopOnly = false; }
                         }
                         answer.Targeted = true;
                         previous = answer;
@@ -253,6 +257,17 @@ namespace ReadAloudCompanion {
                 budget = 2000;
                 var tree = Cached(window.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
                 var result = AnswerSelector.Select(tree, current);
+                if (!result.IsDot && previous != null && context == current && DateTime.UtcNow < expires) {
+                    var replacement = FindAnswerGroup(tree, previous.Key);
+                    if (replacement != null && replacement != tree) {
+                        var resumed = RefreshGroup(replacement, current, previous);
+                        if (resumed != null) {
+                            resumed.Busy = result.Busy;
+                            resumed.PlainStopOnly = result.PlainStopOnly;
+                            result = resumed;
+                        }
+                    }
+                }
                 if (result.IsDot && result.Text.Length > 0) {
                     var group = FindAnswerGroup(tree, result.Key);
                     if (group != null && group != tree && AnswerSelector.Select(group, current).Text == result.Text) {
@@ -268,7 +283,7 @@ namespace ReadAloudCompanion {
             AccessibleNode root = ReadNode(window, watch, ref count, 0);
             if (count >= 2000 || watch.ElapsedMilliseconds > 1500)
                 return new Snapshot { Status = "Accessibility tree too large. Use Read clipboard." };
-            return AnswerSelector.Select(root, pid + ":" + hwnd + ":" + root.Name);
+            return GetForegroundWindow() == hwnd ? AnswerSelector.Select(root, pid + ":" + hwnd + ":" + root.Name) : new Snapshot();
         }
         static AccessibleNode ReadNode(AutomationElement e, Stopwatch watch, ref int count, int depth) {
             var n = new AccessibleNode();
@@ -475,6 +490,21 @@ namespace ReadAloudCompanion {
                     form.Quit();
                     Check(form.IsDisposed, "explicit exit");
                 }
+                var oldTurn = new AccessibleNode { Id="assistant-old", Key="old", Children=new List<AccessibleNode> {
+                    new AccessibleNode { Kind="Text", Name=new string('o',398) } } };
+                var dotRole = new AccessibleNode { Kind="Text", Name="Dot said:", Key="new" };
+                var replyNode = new AccessibleNode { Kind="Text", Name=new string('d',173) };
+                var mixed = new AccessibleNode { Children=new List<AccessibleNode> { oldTurn, dotRole, replyNode } };
+                var first = AnswerSelector.Select(mixed,"mixed");
+                Check(first.IsDot && first.Key=="new" && first.Text==replyNode.Name, "never combine older body and newer Dot label");
+                mixed.Children.Remove(dotRole);
+                replyNode.Name += " continued";
+                var continued = AccessibilityReader.RefreshGroup(mixed,"mixed",first);
+                Check(continued != null && continued.Recovered && continued.Text==replyNode.Name, "recover live reply beside stale 398 character container");
+                mixed.Children.Remove(replyNode);
+                Check(AccessibilityReader.RefreshGroup(mixed,"mixed",first)==null,"reject unrelated older body");
+                mixed.Children.Add(new AccessibleNode { Kind="Text", Name="You said:" });
+                Check(AnswerSelector.Select(mixed,"mixed").Text=="","no stale assistant reply after user turn");
                 DateTime t = DateTime.UtcNow;
                 var follow = new CompletionTracker();
                 string body = new string('a', 84) + new string('b', 18) + " finished";
