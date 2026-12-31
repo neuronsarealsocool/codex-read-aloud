@@ -1,4 +1,4 @@
-# Read Aloud 1.6.5
+# Read Aloud 1.6.6
 
 Offline Windows speech for Codex completed answers, with optional visible progress narration and inline controls.
 

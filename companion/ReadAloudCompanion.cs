@@ -256,7 +256,18 @@ namespace ReadAloudCompanion {
         bool polling;
         int epoch;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
-        public CompanionForm(string path, bool watch) {
+        bool startHidden, exiting;
+        protected override void SetVisibleCore(bool visible) {
+            if (visible && startHidden) {
+                startHidden = false;
+                if (!IsHandleCreated) CreateHandle();
+                visible = false;
+            }
+            base.SetVisibleCore(visible);
+        }
+        internal void Quit() { exiting = true; Close(); }
+        public CompanionForm(string path, bool watch, bool trayStart) {
+            startHidden = trayStart;
             reader = path;
             Text = "Read Aloud Companion";
             ClientSize = new Size(540, 240);
@@ -293,10 +304,16 @@ namespace ReadAloudCompanion {
             var menu = new ContextMenuStrip();
             menu.Items.Add("Show controls", null, delegate { Show(); WindowState = FormWindowState.Normal; Activate(); });
             menu.Items.Add("Stop speech", null, async delegate { epoch++; tracker.SuppressPending(); await Command("Stop", null, null); });
-            menu.Items.Add("Exit", null, delegate { Close(); });
+            menu.Items.Add("Exit", null, delegate { Quit(); });
             tray.ContextMenuStrip = menu;
             tray.DoubleClick += delegate { Show(); WindowState = FormWindowState.Normal; Activate(); };
             Resize += delegate { if (WindowState == FormWindowState.Minimized) Hide(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e) {
+                if (!exiting && e.CloseReason == CloseReason.UserClosing) {
+                    e.Cancel = true;
+                    Hide();
+                }
+            };
             FormClosed += delegate { timer.Stop(); tray.Dispose(); };
             timer.Interval = 500; timer.Tick += Poll; timer.Start();
         }
@@ -391,13 +408,26 @@ namespace ReadAloudCompanion {
             using (var mutex = new Mutex(true, "Local\\CodexReadAloudCompanion", out created)) {
                 if (!created) { MessageBox.Show("The companion is already running. Use its tray icon."); return 0; }
                 Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new CompanionForm(reader, !args.Contains("--paused")));
+                Application.Run(new CompanionForm(reader, !args.Contains("--paused"), args.Contains("--tray")));
             }
             return 0;
         }
         static void Check(bool condition, string label) { if (!condition) throw new Exception(label); }
         static int SelfTest() {
             try {
+                using (var form = new CompanionForm("", false, true)) {
+                    form.Visible = true;
+                    Check(!form.Visible && form.IsHandleCreated, "tray launch");
+                    form.Opacity = 0;
+                    form.Show();
+                    Check(form.Visible, "restore controls");
+                    form.Close();
+                    Check(!form.Visible && !form.IsDisposed, "close hides controls");
+                    form.Show();
+                    Check(form.Visible, "restore after close");
+                    form.Quit();
+                    Check(form.IsDisposed, "explicit exit");
+                }
                 DateTime t = DateTime.UtcNow;
                 var tracker = new CompletionTracker();
                 var s = new Snapshot { Context = "chat", Key = "1", Text = "Old answer" };
