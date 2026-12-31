@@ -21,6 +21,7 @@ namespace ReadAloudCompanion {
         public bool Busy;
         public bool IsDot;
         public bool GenericStop;
+        public bool ExplicitStop;
         public bool Targeted;
         public bool FastStart;
     }
@@ -28,6 +29,27 @@ namespace ReadAloudCompanion {
     // Kept independent of UI Automation so startup, streaming and navigation
     // behaviour can be tested without reading a live application's interface.
     public class CompletionTracker {
+        // Keep identity across a disappearing role label. Never substitute saved text.
+        Snapshot pendingDot;
+        DateTime dotDeadline;
+        public bool Recover(Snapshot s, DateTime now) {
+            if (now >= dotDeadline || (pendingDot != null && s.Context != "" && s.Context != pendingDot.Context))
+                pendingDot = null;
+            if (s.IsDot && s.Text.Length > 0 && s.Key.Length > 0) {
+                pendingDot = s;
+                dotDeadline = now.AddSeconds(12);
+                return false;
+            }
+            if (pendingDot == null || s.Context != pendingDot.Context) return false;
+            if (s.Text.Length == 0) return false;
+            if (s.Key == pendingDot.Key && s.Text.StartsWith(pendingDot.Text, StringComparison.Ordinal)) {
+                s.IsDot = true;
+                if (s.GenericStop) s.Busy = s.ExplicitStop;
+                pendingDot = s;
+                return true;
+            }
+            return false;
+        }
         class State {
             public string Candidate = "", Delivered = "";
             public DateTime Changed;
@@ -64,6 +86,7 @@ namespace ReadAloudCompanion {
             return new Snapshot { Context = s.Context, Key = s.Key + ":" + state.Generation, Text = s.Text };
         }
         public void Acknowledge(Snapshot s) {
+            pendingDot = null;
             State state;
             if (contexts.TryGetValue(s.Context, out state)) state.Delivered = state.Candidate;
         }
@@ -72,6 +95,7 @@ namespace ReadAloudCompanion {
             return !s.Busy && s.Text.Length > 0 && contexts.TryGetValue(s.Context, out state) && state.Candidate != state.Delivered;
         }
         public void SuppressPending() {
+            pendingDot = null;
             foreach (State state in contexts.Values) state.Delivered = state.Candidate;
         }
     }
@@ -113,8 +137,9 @@ namespace ReadAloudCompanion {
             List<AccessibleNode> nodes = Flatten(root).ToList();
             AccessibleNode lastHeading = nodes.LastOrDefault(n => Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Dot said|Dot|Assistant said|Assistant):?$", RegexOptions.IgnoreCase));
             bool isDot = lastHeading != null && Regex.IsMatch(lastHeading.Name.Trim(), @"^Dot(?: said)?:?$", RegexOptions.IgnoreCase);
-            bool busy = nodes.Any(n => n.Kind == "Button" && Blocks(n.Name, isDot));
+            bool explicitStop = nodes.Any(n => n.Kind == "Button" && Blocks(n.Name, true));
             bool generic = nodes.Any(n => n.Kind == "Button" && n.Name.Trim().Equals("Stop", StringComparison.OrdinalIgnoreCase));
+            bool busy = explicitStop || (generic && !isDot);
             string key = "", text = "";
             // Explicit assistant message containers are preferred over headings.
             foreach (AccessibleNode n in nodes.Where(IsAssistant)) {
@@ -138,13 +163,15 @@ namespace ReadAloudCompanion {
             }
             // The window identifies the observation context. A new message key
             // distinguishes replies; generation transitions cover repeated text.
-            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, GenericStop = generic,
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, GenericStop = generic, ExplicitStop = explicitStop,
                 Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
         }
     }
 
     static class AccessibilityReader {
         static AutomationElement target;
+        static string targetKey;
+        static bool streaming;
         internal static void ForgetAnswer() { target = null; }
         static string context;
         static DateTime expires;
@@ -197,7 +224,7 @@ namespace ReadAloudCompanion {
                 if (target != null && current == context && DateTime.UtcNow < expires) {
                     var group = Cached(target.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
                     var answer = AnswerSelector.Select(group, current);
-                    if (answer.Text.Length > 0 && answer.IsDot && GetForegroundWindow() == hwnd) {
+                    if (answer.Text.Length > 0 && answer.Key == targetKey && answer.IsDot && GetForegroundWindow() == hwnd) {
                         // The generation button can live outside the answer group.
                         using (Request(TreeScope.Element).Activate()) {
                             var buttons = window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
@@ -208,20 +235,23 @@ namespace ReadAloudCompanion {
                             }
                         }
                         answer.Targeted = true;
-                        if (answer.Busy) target = null;
-                        return GetForegroundWindow() == hwnd ? answer : new Snapshot();
+                        // Confirm the end of streaming against the full window before speaking.
+                        if (!streaming || answer.Busy)
+                            return GetForegroundWindow() == hwnd ? answer : new Snapshot();
                     }
                 }
                 target = null;
                 budget = 2000;
                 var tree = Cached(window.GetUpdatedCache(Request(TreeScope.Subtree)), ref budget, 0);
                 var result = AnswerSelector.Select(tree, current);
-                if (result.IsDot && !result.Busy && result.Text.Length > 0) {
+                if (result.IsDot && result.Text.Length > 0) {
                     var group = FindAnswerGroup(tree, result.Key);
                     if (group != null && group != tree && AnswerSelector.Select(group, current).Text == result.Text) {
                         target = group.Element;
+                        targetKey = result.Key;
+                        streaming = result.Busy;
                         context = current;
-                        expires = DateTime.UtcNow.AddMilliseconds(1450);
+                        expires = DateTime.UtcNow.AddMilliseconds(result.Busy ? 4000 : 1450);
                     }
                 }
                 if (result.Text.Length > 0 || result.Busy) return GetForegroundWindow() == hwnd ? result : new Snapshot();
@@ -340,11 +370,12 @@ namespace ReadAloudCompanion {
                 Snapshot snapshot = await Task.Run(() => AccessibilityReader.ReadForeground());
                 long detectionMs = detectionWatch.ElapsedMilliseconds;
                 if (revision != epoch || !automatic.Checked) return;
+                bool recovered = tracker.Recover(snapshot, DateTime.UtcNow);
                 snapshot.FastStart = fastStart.Checked;
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
-                if (ready != null || !tracker.Pending(snapshot)) AccessibilityReader.ForgetAnswer();
-                LogTiming(new { stage = "detection", milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, genericStop = snapshot.GenericStop, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
+                if (ready != null || (!(snapshot.IsDot && snapshot.Busy) && !tracker.Pending(snapshot))) AccessibilityReader.ForgetAnswer();
+                LogTiming(new { stage = "detection", recovered = recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, genericStop = snapshot.GenericStop, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
                 var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
@@ -438,6 +469,21 @@ namespace ReadAloudCompanion {
                     Check(form.IsDisposed, "explicit exit");
                 }
                 DateTime t = DateTime.UtcNow;
+                var gap = new CompletionTracker();
+                var partial = new Snapshot { Context="dot", Key="msg", Text="Opening", IsDot=true, Busy=true };
+                gap.Recover(partial,t);
+                gap.Observe(partial,t);
+                var missing = new Snapshot { Context="dot" };
+                Check(!gap.Recover(missing,t.AddSeconds(1)) && gap.Observe(missing,t.AddSeconds(1)) == null, "gap cannot speak partial text");
+                var resumed = new Snapshot { Context="dot", Key="msg", Text="Opening and ending.", FastStart=true, GenericStop=true, Busy=true };
+                Check(gap.Recover(resumed,t.AddSeconds(2)), "same message resumes without Dot heading");
+                gap.Observe(resumed,t.AddSeconds(2));
+                var complete = gap.Observe(resumed,t.AddSeconds(3));
+                Check(complete != null && complete.Text == resumed.Text, "speak fresh completed text");
+                gap.Acknowledge(complete);
+                Check(gap.Observe(resumed,t.AddSeconds(5)) == null, "no replay");
+                gap.Recover(partial,t);
+                Check(!gap.Recover(new Snapshot { Context="other", Key="msg", Text="Opening" },t.AddSeconds(1)), "never recover across conversations");
                 var tracker = new CompletionTracker();
                 var s = new Snapshot { Context = "chat", Key = "1", Text = "Old answer" };
                 Check(tracker.Observe(s, t) == null, "startup must skip history");
