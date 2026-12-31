@@ -4,7 +4,7 @@ A separate Windows tray application for Chat, Work and Codex surfaces. It sends 
 
 ## Run
 
-Download `codex-read-aloud-1.6.13.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.13), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
+Download `codex-read-aloud-1.6.14.zip` from the [GitHub release](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.6.14), extract it, and double-click **Install-Companion.cmd**. Close an existing companion before updating. This copies the executable and required reader scripts into `%LOCALAPPDATA%\CodexReadAloud\companion`, creates a desktop shortcut, and opens the controls. You can delete the extracted download afterward. The executable is unsigned; building from source is also supported.
 
 From a repository clone:
 
@@ -37,7 +37,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File plugins/read-aloud/scrip
 
 Fixture tests cover startup/history suppression, generation settling, repeated identical replies, Stop suppression, assistant container/heading selection and refusal to read unlabelled window text. Bridge tests use isolated muted Windows settings, check duplicate suppression in both directions, JSON/Unicode input and automatic-off behaviour. They do not inspect a live app.
 
-### Fast start (1.6.13)
+### Fast start (1.6.14)
 The Fast start checkbox is enabled on launch and uses a one-second fallback regardless of assistant heading. Uncheck it for the conservative fallback described above. Recognised active generation still blocks playback. Without a recognised generation control, pauses longer than one second can trigger speech before completion. Timing-only diagnostics (no answer text, titles or message identifiers) are rotated at roughly 1 MB with one previous file retained in LocalAppData/CodexReadAloud/companion-timing.jsonl; reader_dispatch measures queue submission, not audible sound onset.
 
 Windows accessibility properties are retrieved in batches. While a Dot answer settles, the companion refreshes its message group and checks generation buttons. The targeted timing flag identifies these checks. Full scans resume after delivery or cache expiry.
@@ -49,3 +49,5 @@ If the message group changes, full scans can continue tracking a reply in the sa
 The reader records queued and suppressed cross-source duplicate requests in a capped reader-timing.jsonl alongside settings. Dot-tagged hook requests appear as dot-hook. Other modes are recorded by name. No answer text or turn identifiers are included. Update both the plugin reader and companion to trace both paths.
 
 Completion detection uses response actions such as Good response after the latest message, with 400 ms of stable text. Explicit generation controls block playback. A plain Stop alone cannot block a Dot-labelled or recovered answer indefinitely. Without actions, that case waits one second in Fast start or three seconds otherwise. Pauses can still lead to early playback. Timing records include actions and plainStop flags.
+
+The foreground reader first checks Windows TextPattern visible ranges for a user turn, Dot heading and generation or response marker in one range. It falls back to the accessibility tree when those boundaries are missing. Separate heading and body groups require a response footer for the wrapped fallback. The document and route fields in the timing log record which path was available without storing reply text. Unsupported layouts, cropped responses, or missing labels can still prevent reading. Use Read clipboard in those cases.

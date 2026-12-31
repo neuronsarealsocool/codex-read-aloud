@@ -24,6 +24,7 @@ namespace ReadAloudCompanion {
         public bool AnswerActions;
         public bool Targeted;
         public bool FastStart;
+        public string Route = "tree";
     }
 
     // Kept independent of UI Automation so startup, streaming and navigation
@@ -36,6 +37,8 @@ namespace ReadAloudCompanion {
             if (String.IsNullOrWhiteSpace(s.Text)) return;
             string text = Regex.Replace(s.Text, @"\s+", " ").Trim();
             if (s.IsDot) {
+                if (dotText != null && text == dotText && s.Key != dotKey && (s.Route == "document" || dotKey.StartsWith("document:")))
+                    s.Key = dotKey;
                 dotWindow = s.Context;
                 dotKey = s.Key;
                 dotText = text;
@@ -158,6 +161,23 @@ namespace ReadAloudCompanion {
                     }
                 }
             }
+            // Chromium can wrap the role heading and the body in separate groups.
+            // Require a response footer before accepting text outside the role's parent.
+            bool wrapped = false;
+            if (isDot && text.Length == 0) {
+                var reading = new List<string>();
+                foreach (var item in nodes.Skip(nodes.IndexOf(role)+1)) {
+                    if (item.Kind == "Edit" || item.Kind == "MenuItem" || IsUser(item) || IsAssistant(item)) break;
+                    if (item.Kind == "Button") {
+                        if (Regex.IsMatch(item.Name.Trim(), @"^(Copy (response|message|answer)|Good response|Bad response|Regenerate response)$", RegexOptions.IgnoreCase)) {
+                            text = String.Join("\n",reading).Trim();
+                            wrapped = text.Length > 0;
+                        }
+                        break;
+                    }
+                    if (item.Kind == "Text" && item.Children.Count == 0) reading.Add(item.Name);
+                }
+            }
             bool actions = false;
             if (role != null && text.Length > 0) {
                 // Never count previous turns' actions or a code block's Copy button.
@@ -168,12 +188,82 @@ namespace ReadAloudCompanion {
             }
             // The window identifies the observation context. A new message key
             // distinguishes replies; generation transitions cover repeated text.
-            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, PlainStopOnly = busy && !explicitStop, AnswerActions = actions,
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, PlainStopOnly = busy && !explicitStop, AnswerActions = actions, Route = wrapped ? "wrapped" : "tree",
                 Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
         }
     }
 
     static class AccessibilityReader {
+        // Read the app's rendered text ranges in one operation, without walking
+        // every accessibility node. Require role boundaries, never read a whole page.
+        internal static Snapshot ParseDocument(string visible, string window) {
+            var lines = visible.Split(new [] {'\r','\n'}, StringSplitOptions.RemoveEmptyEntries)
+                .Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
+            int start = -1;
+            string user = null;
+            for (int i = 0; i < lines.Length; i++) {
+                string line = lines[i];
+                if (Regex.IsMatch(line, @"^(You said|You|User):?$", RegexOptions.IgnoreCase)) {
+                    user = i + 1 < lines.Length ? lines[i+1] : null;
+                    start = -1;
+                } else if (Regex.IsMatch(line, @"^(Assistant|ChatGPT|Codex)( said)?:?$", RegexOptions.IgnoreCase)) {
+                    start = -1; user = null;
+                } else if (Regex.IsMatch(line, @"^Dot( said)?:?$", RegexOptions.IgnoreCase) && user != null) {
+                    if (line == user) return null;
+                    start = i + 1;
+                }
+            }
+            if (start < 0 || start >= lines.Length) return null;
+            var body = new List<string>();
+            bool footer = false, generating = false;
+            for (int i = start; i < lines.Length; i++) {
+                string line = lines[i];
+                if (Regex.IsMatch(line, @"^(Copy (response|answer|message)|Good response|Bad response|Regenerate response|Read aloud)$", RegexOptions.IgnoreCase)) {
+                    footer = true; break;
+                }
+                if (Regex.IsMatch(line, @"^Stop (generating|response|streaming)$", RegexOptions.IgnoreCase)) {
+                    generating = true; break;
+                }
+                if (Regex.IsMatch(line, @"^(Copy|Stop|Send|Ask anything|Message Dot|Ask Dot|ChatGPT can make mistakes.*)$", RegexOptions.IgnoreCase)) break;
+                body.Add(line);
+            }
+            if (body.Count == 0 || (!footer && !generating)) return null;
+            return new Snapshot { Context=window, Key="document:" + user.GetHashCode(), IsDot=true,
+                Text=String.Join("\n",body), Route="document", Busy=generating, AnswerActions=footer,
+                Status="Watching the latest visible Dot reply." };
+        }
+        static Snapshot ReadDocument(AutomationElement window, string current, out string reason) {
+            reason = "no-document";
+            var docs = window.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+            Snapshot answer = null;
+            for (int i=0; i<Math.Min(4,docs.Count); i++) {
+                var doc = docs[i];
+                if (doc.Current.IsOffscreen || doc.Current.IsPassword) continue;
+                object pattern;
+                reason = "no-text-pattern";
+                if (!doc.TryGetCurrentPattern(TextPattern.Pattern, out pattern)) continue;
+                reason = "no-visible-turn";
+                foreach (var range in ((TextPattern)pattern).GetVisibleRanges()) {
+                    string visible = range.GetText(32769);
+                    if (visible.Length > 32768) continue;
+                    var match = ParseDocument(visible,current);
+                    if (match == null) continue;
+                    if (answer != null && answer.Text != match.Text) { reason="ambiguous"; return null; }
+                    answer = match;
+                }
+            }
+            if (answer == null) return null;
+            using (Request(TreeScope.Element).Activate()) {
+                var buttons = window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                foreach (AutomationElement button in buttons) {
+                    string label = (button.Cached.Name ?? "").Trim();
+                    if (Regex.IsMatch(label, @"^Stop (generating|response|streaming)$", RegexOptions.IgnoreCase)) answer.Busy = true;
+                }
+            }
+            return answer;
+        }
+        internal static string DocumentStatus = "inactive";
         static AutomationElement target;
         static Snapshot previous;
         internal static void ForgetAnswer() { target = null; previous = null; }
@@ -231,6 +321,7 @@ namespace ReadAloudCompanion {
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
         public static Snapshot ReadForeground() {
+            DocumentStatus = "inactive";
             IntPtr hwnd = GetForegroundWindow();
             uint pid;
             GetWindowThreadProcessId(hwnd, out pid);
@@ -245,6 +336,14 @@ namespace ReadAloudCompanion {
             int count = 0;
             var window = AutomationElement.FromHandle(hwnd);
             string current = pid + ":" + hwnd + ":" + window.Current.Name;
+            try {
+                var direct = ReadDocument(window, current, out DocumentStatus);
+                if (direct != null) {
+                    DocumentStatus = "matched";
+                    ForgetAnswer();
+                    return GetForegroundWindow() == hwnd ? direct : new Snapshot();
+                }
+            } catch (Exception e) { DocumentStatus = e.GetType().Name; }
             try {
                 int budget = 2000;
                 if (target != null && current == context && DateTime.UtcNow < expires) {
@@ -298,12 +397,12 @@ namespace ReadAloudCompanion {
                         expires = DateTime.UtcNow.AddSeconds(4);
                     }
                 }
-                if (result.Text.Length > 0 || result.Busy) return GetForegroundWindow() == hwnd ? result : new Snapshot();
+                return GetForegroundWindow() == hwnd ? result : new Snapshot();
             } catch (Exception) { target = null; } // Older providers may lack cache support.
             watch.Restart();
             AccessibleNode root = ReadNode(window, watch, ref count, 0);
             if (count >= 2000 || watch.ElapsedMilliseconds > 1500)
-                return new Snapshot { Status = "Accessibility tree too large. Use Read clipboard." };
+                return new Snapshot { Route="tree-limit", Status = "Accessibility tree too large. Use Read clipboard." };
             return GetForegroundWindow() == hwnd ? AnswerSelector.Select(root, pid + ":" + hwnd + ":" + root.Name) : new Snapshot();
         }
         static AccessibleNode ReadNode(AutomationElement e, Stopwatch watch, ref int count, int depth) {
@@ -418,7 +517,7 @@ namespace ReadAloudCompanion {
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
                 if (ready != null || (!tracker.Pending(snapshot) && !(snapshot.Busy && snapshot.IsDot))) AccessibilityReader.ForgetAnswer();
-                LogTiming(new { stage = "detection", actions = snapshot.AnswerActions, plainStop = snapshot.PlainStopOnly, recovered = snapshot.Recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
+                LogTiming(new { stage = "detection", route = snapshot.Route, document = AccessibilityReader.DocumentStatus, actions = snapshot.AnswerActions, plainStop = snapshot.PlainStopOnly, recovered = snapshot.Recovered, milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
                 var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
@@ -530,6 +629,26 @@ namespace ReadAloudCompanion {
                 mixed.Children.Add(new AccessibleNode { Kind="Text", Name="You said:" });
                 Check(AnswerSelector.Select(mixed,"mixed").Text=="","no stale assistant reply after user turn");
                 DateTime t = DateTime.UtcNow;
+                string docHistory = "You said:\nFirst\nDot said:\nOld answer\nCopy response\nYou said:\nSecond\n";
+                var documentTracker = new CompletionTracker();
+                var streamingDoc = AccessibilityReader.ParseDocument(docHistory + "Dot\nPart\nStop generating", "test");
+                Check(streamingDoc != null && streamingDoc.Busy && streamingDoc.Text=="Part", "document streaming");
+                documentTracker.Observe(streamingDoc,t);
+                var finalDoc = AccessibilityReader.ParseDocument(docHistory + "Dot\nPart one\nPart two\nGood response\nMessage Dot\nDraft", "test");
+                Check(finalDoc.AnswerActions && finalDoc.Text=="Part one\nPart two", "document latest turn excludes history and controls");
+                Check(documentTracker.Observe(finalDoc,t.AddSeconds(1))==null && documentTracker.Observe(finalDoc,t.AddSeconds(1.5))!=null, "document completion");
+                documentTracker.Acknowledge(finalDoc);
+                Check(documentTracker.Observe(finalDoc,t.AddSeconds(2))==null, "document once");
+                Check(AccessibilityReader.ParseDocument(docHistory,"test")==null, "unanswered turn");
+                Check(AccessibilityReader.ParseDocument("Dot\nSidebar text","test")==null, "reject isolated sidebar label");
+                Check(AccessibilityReader.ParseDocument(docHistory+"Dot\nReply\nUnmarked draft","test")==null, "reject unbounded document text");
+                var nested = new AccessibleNode { Children=new List<AccessibleNode> {
+                    new AccessibleNode { Children=new List<AccessibleNode> { dotRole } },
+                    new AccessibleNode { Children=new List<AccessibleNode> { replyNode } },
+                    new AccessibleNode { Kind="Button", Name="Copy response" } } };
+                Check(AnswerSelector.Select(nested,"nested").Text==replyNode.Name, "wrapped heading with footer");
+                nested.Children.Insert(1,new AccessibleNode { Kind="Edit", Name="private draft" });
+                Check(AnswerSelector.Select(nested,"nested").Text=="", "never cross composer");
                 var footerTracker = new CompletionTracker();
                 var stopButton = new AccessibleNode { Kind="Button", Name="Stop" };
                 var actionsTree = new AccessibleNode { Children=new List<AccessibleNode> {
