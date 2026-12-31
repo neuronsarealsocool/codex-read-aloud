@@ -1,6 +1,6 @@
 {
   "name": "read-aloud",
-  "version": "1.6.6",
+  "version": "1.6.7",
   "description": "Read Codex answers and visible progress aloud using offline Windows or Kokoro voices.",
   "skills": "./skills/",
   "hooks": "./hooks/hooks.json",

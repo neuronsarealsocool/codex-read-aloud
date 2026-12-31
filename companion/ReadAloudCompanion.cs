@@ -20,6 +20,7 @@ namespace ReadAloudCompanion {
         public string Context = "", Key = "", Text = "", Status = "";
         public bool Busy;
         public bool IsDot;
+        public bool GenericStop;
         public bool Targeted;
         public bool FastStart;
     }
@@ -104,11 +105,16 @@ namespace ReadAloudCompanion {
             if ((n.Kind == "Text" || n.Kind == "DocumentText") && !String.IsNullOrWhiteSpace(n.Name)) { yield return n.Name; yield break; }
             foreach (AccessibleNode c in n.Children) foreach (string t in Texts(c)) yield return t;
         }
+        internal static bool Blocks(string label, bool dot) {
+            return (!dot && label.Trim().Equals("Stop", StringComparison.OrdinalIgnoreCase))
+                || Regex.IsMatch(label.Trim(), @"^Stop (generating|response|streaming)$", RegexOptions.IgnoreCase);
+        }
         public static Snapshot Select(AccessibleNode root, string window) {
             List<AccessibleNode> nodes = Flatten(root).ToList();
             AccessibleNode lastHeading = nodes.LastOrDefault(n => Regex.IsMatch(n.Name.Trim(), @"^(ChatGPT said|Codex said|Dot said|Dot|Assistant said|Assistant):?$", RegexOptions.IgnoreCase));
             bool isDot = lastHeading != null && Regex.IsMatch(lastHeading.Name.Trim(), @"^Dot(?: said)?:?$", RegexOptions.IgnoreCase);
-            bool busy = nodes.Any(n => n.Kind == "Button" && Regex.IsMatch(n.Name.Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase));
+            bool busy = nodes.Any(n => n.Kind == "Button" && Blocks(n.Name, isDot));
+            bool generic = nodes.Any(n => n.Kind == "Button" && n.Name.Trim().Equals("Stop", StringComparison.OrdinalIgnoreCase));
             string key = "", text = "";
             // Explicit assistant message containers are preferred over headings.
             foreach (AccessibleNode n in nodes.Where(IsAssistant)) {
@@ -117,7 +123,7 @@ namespace ReadAloudCompanion {
             }
             // Some Chromium accessibility trees expose sibling role headings.
             // Read only between the last assistant heading and the next role.
-            if (text.Length == 0) {
+            if (text.Length == 0 || (isDot && lastHeading.Kind == "Text" && lastHeading.Children.Count == 0 && nodes.FindLastIndex(IsAssistant) == nodes.IndexOf(lastHeading))) {
                 int start = nodes.FindLastIndex(IsAssistant);
                 if (start >= 0) {
                     key = nodes[start].Key;
@@ -132,7 +138,7 @@ namespace ReadAloudCompanion {
             }
             // The window identifies the observation context. A new message key
             // distinguishes replies; generation transitions cover repeated text.
-            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot,
+            return new Snapshot { Context = window, Key = key, Text = text, Busy = busy, IsDot = isDot, GenericStop = generic,
                 Status = text.Length == 0 ? "No identifiable assistant answer. Use Read clipboard." : busy ? "Answer still generating..." : "Watching for a completed answer..." };
         }
     }
@@ -195,8 +201,11 @@ namespace ReadAloudCompanion {
                         // The generation button can live outside the answer group.
                         using (Request(TreeScope.Element).Activate()) {
                             var buttons = window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-                            foreach (AutomationElement button in buttons)
-                                if (Regex.IsMatch((button.Cached.Name ?? "").Trim(), @"^Stop(?: generating| response| streaming)?$", RegexOptions.IgnoreCase)) answer.Busy = true;
+                            foreach (AutomationElement button in buttons) {
+                                string label = (button.Cached.Name ?? "").Trim();
+                                if (AnswerSelector.Blocks(label, answer.IsDot)) answer.Busy = true;
+                                if (label.Equals("Stop", StringComparison.OrdinalIgnoreCase)) answer.GenericStop = true;
+                            }
                         }
                         answer.Targeted = true;
                         if (answer.Busy) target = null;
@@ -335,7 +344,7 @@ namespace ReadAloudCompanion {
                 status.Text = snapshot.Status;
                 Snapshot ready = tracker.Observe(snapshot, DateTime.UtcNow);
                 if (ready != null || !tracker.Pending(snapshot)) AccessibilityReader.ForgetAnswer();
-                LogTiming(new { stage = "detection", milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
+                LogTiming(new { stage = "detection", milliseconds = detectionMs, targeted = snapshot.Targeted, busy = snapshot.Busy, genericStop = snapshot.GenericStop, dot = snapshot.IsDot, fast = snapshot.FastStart, characters = snapshot.Text.Length, ready = ready != null });
                 if (ready == null) return;
                 var dispatchWatch = Stopwatch.StartNew();
                 string result = await Command("Companion", json.Serialize(new { text = ready.Text, id = ready.Key }), null);
@@ -489,6 +498,12 @@ namespace ReadAloudCompanion {
                     Check(AccessibilityReader.FindAnswerGroup(outer, selected.Key) == tree, "locate Dot siblings");
                     Check(AccessibilityReader.FindAnswerGroup(outer, "stale") == null, "missing answer requires rescan");
                 }
+                tree.Children.Last().Name = "Stop";
+                tree.Children.Insert(0, new AccessibleNode { Id = "message-assistant-1", Children = new List<AccessibleNode> {
+                    new AccessibleNode { Kind = "Text", Name = "Old reply" } } });
+                var dotReply = AnswerSelector.Select(tree, "window");
+                Check(dotReply.GenericStop && !dotReply.Busy && dotReply.Text == "Newest reply", "generic Stop cannot block latest Dot heading");
+                Check(AnswerSelector.Blocks("Stop", false) && AnswerSelector.Blocks("Stop generating", true), "generation guards");
                 tree.Children.Clear(); tree.Children.Add(new AccessibleNode { Kind = "Text", Name = "Unlabelled text" });
                 Check(AnswerSelector.Select(tree, "window").Text == "", "fail closed without assistant marker");
                 Console.WriteLine("Companion fixture tests passed."); return 0;
