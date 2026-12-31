@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Happy Web Read Aloud",
+  "version": "1.8.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtWvCTp6BI1MmFL72tUGgQZiT5AcNeryp0u0YfRQNgpz7Xnam3H/8Lsey2jHIdGHWfgjLNYSsS7WRF7d1JzPB/4SaGfj1yJgRYIRuuIjrpu/9l6SVoS+39xBEksLmkqRrrZSlkD5RGdXS1ZLvYljt66JdcOPaTkGYi3+wFjMzf1Ef26ZtDZBhjrOscOeNPqcKMQlWKdNYivv7Nzd0yIb67qIkwPGsZ7UAZaXXF6UG8kJGTsYFJRwgt/ay4rILW7UnzQVKPgrqsMMF02bSAaMFRHsnIBX1fUHa7EOIg7h8IP8BUX8UvtlWj92d7bpfVSaHgdFkdHteVkiNNulNpLVTYQIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://queued-tablet-2f9v.here.now/*"
+      ],
+      "js": [
+        "happy.js"
+      ]
+    }
+  ],
+  "action": {
+    "default_title": "Happy Web Read Aloud"
+  }
+}

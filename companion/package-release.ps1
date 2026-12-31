@@ -6,7 +6,7 @@ $version = $manifest.version
 & (Join-Path $PSScriptRoot 'build.ps1') -Test
 $stage = Join-Path $env:TEMP ('ReadAloudPackage-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($stage)
-foreach ($directory in @('.agents', 'plugins', 'dot-read-aloud')) { Copy-Item -LiteralPath (Join-Path $repo $directory) -Destination $stage -Recurse }
+foreach ($directory in @('.agents', 'plugins', 'dot-read-aloud', 'edge')) { Copy-Item -LiteralPath (Join-Path $repo $directory) -Destination $stage -Recurse }
 $companionStage = Join-Path $stage 'companion'
 [void][IO.Directory]::CreateDirectory($companionStage)
 Get-ChildItem -LiteralPath $PSScriptRoot -File | Copy-Item -Destination $companionStage

@@ -25,13 +25,27 @@ Extract the release ZIP. Install the Windows companion with Install-Companion.cm
 
 In your main Dot conversation, ask “Use the dot-read-aloud skill for each completed reply on this PC.” The skill hands the finished answer to the local reader and returns without waiting for audio. It respects Auto off. Dot needs local execution and skill access. Invocation is best effort and can miss replies. To stop, ask Dot to stop using the skill.
 
+## Happy Web in Microsoft Edge (Windows)
+
+This optional extension runs only on https://queued-tablet-2f9v.here.now/. Extract the release ZIP and run the following from its root in PowerShell.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File edge/install.ps1
+```
+
+In Edge open `edge://extensions`, enable Developer mode, choose Load unpacked and select `%LOCALAPPDATA%\CodexReadAloud\HappyEdge\extension`. Refresh Happy Web. The helper is registered for the current Windows user and shares local reader settings. No companion window is required.
+
+Auto reads the lowest visible assistant bubble after 1.5 seconds of stable text. Read latest repeats that bubble. Stop cancels shared playback. Auto off pauses automatic detection on that tab. Global reader Off disables speech. Initial history and mouse-wheel scrolling are suppressed briefly. The extension recognises the current fork by its incoming bubble layout. Changes to styling, long streaming pauses, virtual scrolling or identical replies can cause missed, repeated or partial speech. No chat text is sent to a remote speech service.
+
+Remove the extension via Edge, then remove the current-user registry key Software\Microsoft\Edge\NativeMessagingHosts\local.happy.reader and the HappyEdge folder to uninstall the helper.
+
 ## Features
 
 ### Desktop companion (1.6, experimental)
 
 The local completion hook does not cover ordinary Chat or cloud-orchestrated Work. The separate Windows [desktop companion](companion/README.md) provides tray controls, a manual Read clipboard fallback and accessibility-based detection for the foreground Codex/ChatGPT app. It reuses the existing offline voices and prevents duplicate speech when the local completion hook also handles an answer. The initial user reports successful playback; detection remains experimental because app layouts and accessibility labels vary.
 
-Download and extract [the 1.7.0 release ZIP](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.7.0), then double-click **Install-Companion.cmd**. No Codex plugin installation is needed for the companion's manual or accessibility modes. The installer copies its dependencies locally, creates a desktop shortcut and launches the controls. Keep the chat app in the foreground and request a new answer. Kokoro remains optional and needs its one-time setup; Windows voices work immediately when installed.
+Download and extract [the 1.8.0 release ZIP](https://github.com/neuronsarealsocool/codex-read-aloud/releases/tag/v1.8.0), then double-click **Install-Companion.cmd**. No Codex plugin installation is needed for the companion's manual or accessibility modes. The installer copies its dependencies locally, creates a desktop shortcut and launches the controls. Keep the chat app in the foreground and request a new answer. Kokoro remains optional and needs its one-time setup; Windows voices work immediately when installed.
 
 ### Additional Windows voices (1.4)
 
@@ -135,4 +149,4 @@ After Kokoro setup, run its installed venv Python with `plugins/read-aloud/scrip
 
 After GPU setup, add `--require-cuda` to that test command to verify both synthesis and playback actually retain CUDA rather than silently using CPU fallback.
 
-Current version: **1.7.0**. Licensed under MIT; see [LICENSE](LICENSE).
+Current version: **1.8.0**. Licensed under MIT; see [LICENSE](LICENSE).
