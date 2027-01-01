@@ -3,15 +3,60 @@
   host.style.cssText = 'position:fixed;right:12px;top:56px;z-index:2147483646';
   const ui = host.attachShadow({mode:'closed'});
   ui.innerHTML = `<style>
-  section{display:flex;gap:4px;background:#202427;padding:5px;border-radius:12px;box-shadow:0 2px 10px #0003}
+  :host{width:max-content;max-width:100vw}
+  section{display:flex;flex-wrap:wrap;gap:4px;background:#202427;padding:5px;border-radius:12px;box-shadow:0 2px 10px #0003}
+  #move{touch-action:none;user-select:none;cursor:grab;font-size:18px;line-height:1;background:transparent;color:#cdd5dc}
+  #move:active{cursor:grabbing}
   button{border:0;border-radius:8px;background:#373e43;color:white;font:13px system-ui;padding:7px;cursor:pointer}
   button[aria-pressed=true]{background:#116951}button:hover{filter:brightness(1.3)}
   output{display:block;max-width:240px;background:#202427;color:white;font:13px system-ui;border-radius:7px}
   output:not(:empty){padding:6px}</style>
-  <section><button id="read">🔊 Read latest</button><button id="stop">Stop</button><button id="auto">Auto on</button><button id="hide" title="Collapse controls">−</button></section>
+  <section><button id="move" aria-label="Move toolbar" title="Drag or use arrow keys to move. Double-click to reset.">⠿</button><button id="read">🔊 Read latest</button><button id="stop">Stop</button><button id="auto">Auto on</button><button id="hide" title="Collapse controls">−</button></section>
   <output aria-live="polite"></output>`;
   document.body.append(host);
   const el = id => ui.getElementById(id);
+  const grip = el('move');
+  let position = null, drag = null, moved = false;
+  function place() {
+    const x = position?.x ?? innerWidth - Math.ceil(host.getBoundingClientRect().width) - 12;
+    const y = position?.y ?? 56;
+    host.style.right = 'auto';
+    host.style.left = Math.max(0, Math.min(x, innerWidth - Math.ceil(host.getBoundingClientRect().width))) + 'px';
+    host.style.top = Math.max(0, Math.min(y, innerHeight - Math.ceil(host.getBoundingClientRect().height))) + 'px';
+  }
+  function save() {
+    moved = true;
+    if (position) position = {x:host.offsetLeft, y:host.offsetTop};
+    chrome.storage.local.set({toolbarPosition:position});
+  }
+  chrome.storage.local.get({toolbarPosition:null}).then(({toolbarPosition:p})=>{
+    if (!moved && !drag && Number.isFinite(p?.x) && Number.isFinite(p?.y)) {
+      position = p; place();
+    }
+  });
+  new ResizeObserver(place).observe(host);
+  window.addEventListener('resize',place);
+  grip.onpointerdown = e => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    grip.setPointerCapture(e.pointerId);
+    drag = {id:e.pointerId, dx:e.clientX-host.offsetLeft, dy:e.clientY-host.offsetTop};
+  };
+  grip.onpointermove = e => {
+    if (drag?.id !== e.pointerId) return;
+    position = {x:e.clientX-drag.dx, y:e.clientY-drag.dy};
+    place();
+  };
+  grip.onlostpointercapture = e => {
+    if (drag?.id === e.pointerId) { drag = null; save(); }
+  };
+  grip.ondblclick = () => { position = null; place(); save(); };
+  grip.onkeydown = e => {
+    const delta = {ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+    if (!delta) return;
+    e.preventDefault(); e.stopPropagation();
+    position = {x:host.offsetLeft+delta[0]*10,y:host.offsetTop+delta[1]*10};
+    place(); save();
+  };
   let auto = true, url = '', baselineUntil = 0, candidate = '', since = 0, last = '', dirty = true;
   const status = text => { ui.querySelector('output').textContent = text; };
   function latest() {
